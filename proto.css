@@ -337,3 +337,47 @@ html, body { margin: 0; background: var(--canvas); color: var(--text); }
 .tkFlow__bar span.hue--review { background: linear-gradient(90deg, rgba(52,211,153,0.85), rgba(16,140,100,0.85)); }
 .tkFlow__bar span.hue--rework { background: linear-gradient(90deg, rgba(255,180,84,0.9), rgba(210,110,30,0.9)); }
 
+/* Cross-repository analytics button + modal */
+.board__anBtn { color: var(--sea); border-color: rgba(0,246,255,0.35); background: rgba(0,246,255,0.04); }
+.board__anBtn:hover { border-color: var(--sea); background: rgba(0,246,255,0.1); box-shadow: 0 0 12px rgba(0,246,255,0.2); }
+.board__anBtn .iconIco { color: var(--sea); }
+.anCompare { display: flex; flex-direction: column; gap: 14px; margin-top: 10px; }
+.anBarRow { background: rgba(255,255,255,0.02); border: 1px solid var(--hairline); border-radius: 10px; padding: 10px 14px; }
+.anBarRow__top { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }
+.anBarRow__name { display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12.5px; color: #fff; font-weight: 600; min-width: 190px; }
+.anBarRow__meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.anBarRow__right { margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--sea); font-weight: 600; }
+.anStack { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: #1a1f22; margin-top: 8px; gap: 1px; }
+.anStack__seg { height: 100%; min-width: 3px; }
+.anStack__seg.hue--dev { background: linear-gradient(90deg, rgba(0,214,255,0.9), rgba(0,120,212,0.9)); }
+.anStack__seg.hue--review { background: linear-gradient(90deg, rgba(52,211,153,0.9), rgba(16,140,100,0.9)); }
+.anStack__seg.hue--rework { background: linear-gradient(90deg, rgba(255,180,84,0.95), rgba(210,110,30,0.95)); }
+.anStack__seg.hue--other { background: rgba(184,150,255,0.85); }
+.anLegend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 7px; font-family: var(--mono); font-size: 10px; color: var(--faint); }
+.anLegend__item { display: inline-flex; align-items: center; gap: 5px; }
+.anLegend__dot { width: 7px; height: 7px; border-radius: 2px; display: inline-block; }
+.anLegend__dot.hue--dev { background: #00d6ff; }
+.anLegend__dot.hue--review { background: #34d399; }
+.anLegend__dot.hue--rework { background: #ffb454; }
+.anLeadBars { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 8px; }
+.anLeadLine { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
+.anLeadLine__lbl { width: 72px; flex: none; text-transform: uppercase; letter-spacing: 0.08em; }
+.anLeadLine__track { flex: 1; height: 5px; background: #1a1f22; border-radius: 3px; overflow: hidden; }
+.anLeadLine__fill { display: block; height: 100%; border-radius: 3px; }
+.anLeadLine__fill.is-med { background: linear-gradient(90deg, #00fff0, #00b8ff); }
+.anLeadLine__fill.is-avg { background: linear-gradient(90deg, #b896ff, #7b5cff); }
+.anLeadLine__fill.is-p90 { background: linear-gradient(90deg, #ffb454, #e07020); }
+.anLeadLine__val { width: 68px; text-align: right; color: var(--text); flex: none; }
+.anRepoGrid { display: grid; grid-template-columns: 1fr; gap: 14px; margin-top: 10px; }
+@media (min-width: 920px) { .anRepoGrid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.anCard { background: #0f1719; border: 1px solid rgba(0,246,255,0.18); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.anCard__head { display: flex; align-items: center; gap: 8px; }
+.anCard__title { font-family: var(--mono); font-size: 13px; font-weight: 600; color: #fff; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.anCard__sub { margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--sea); }
+.anCard__kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.anKpi { background: rgba(255,255,255,0.025); border: 1px solid var(--hairline); border-radius: 8px; padding: 6px 9px; }
+.anKpi__k { display: block; font-family: var(--mono); font-size: 8.5px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--faint); }
+.anKpi__v { display: block; margin-top: 2px; font-family: var(--mono); font-size: 13px; color: #fff; font-weight: 600; }
+.anKpi__s { display: block; margin-top: 1px; font-family: var(--mono); font-size: 9.5px; color: var(--faint); }
+
+

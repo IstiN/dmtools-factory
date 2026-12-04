@@ -137,4 +137,15 @@ suite('protoBoard — tokensAsset and issue-anchored PR tokens', function () {
     assert.contains(PROTO_SRC, 'function renderLegTimings(box, groups, fallbackTokens)');
     assert.contains(PROTO_SRC, 'actions/workflows/ai-teammate.yml/runs');
   });
+
+  test('bottlenecks filter out non-machine / parked guest cards and include checks/tokens timestamps', function () {
+    assert.contains(PROTO_SRC, 'function isMachinePipelineCard(card, lane, machineAuthors)');
+    assert.contains(PROTO_SRC, 'c.checks?.updatedAt');
+  });
+
+  test('cross-repository analytics modal computes token breakdown and median/avg/p90 PR lead times', function () {
+    assert.contains(PROTO_SRC, 'function computeRepoOverview(');
+    assert.contains(PROTO_SRC, 'async function openAnalytics()');
+    assert.contains(PROTO_SRC, 'analytics-btn');
+  });
 });

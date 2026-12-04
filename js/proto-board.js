@@ -130,10 +130,46 @@ function mergedArchiveFromSearch(json) {
 }
 function cardLastStamp(c) {
   const h = c.history ?? [];
-  const stamps = [c.devStartedAt, c.approvedAt, h.length ? h[h.length - 1].at : void 0, c.prCreated];
+  const t = c.tokens ?? [];
+  const stamps = [
+    c.devStartedAt,
+    c.approvedAt,
+    c.reviewedAt,
+    c.validatingAt,
+    h.length ? h[h.length - 1].at : void 0,
+    t.length ? t[t.length - 1].at ?? void 0 : void 0,
+    c.checks?.updatedAt,
+    c.checks?.runStartedAt,
+    c.checks?.at,
+    c.prCreated
+  ];
   const found = stamps.filter((s) => typeof s === "string" && !Number.isNaN(Date.parse(s)));
   if (!found.length) return null;
   return found.sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+}
+function isMachinePipelineCard(card, lane, machineAuthors) {
+  const labels = card.labels ?? [];
+  if (labels.includes("blocked")) return false;
+  if (lane === "development") {
+    const h = card.history ?? [];
+    const lastState = h.length ? h[h.length - 1].state : "";
+    if (!card.assignee && lastState === "queued") return false;
+  }
+  if (machineAuthors && machineAuthors.length) {
+    const set = new Set(machineAuthors.map((a) => a.toLowerCase()));
+    if (card.pr != null) {
+      const author = (card.author ?? "").toLowerCase();
+      const hasActiveMachineLabel = labels.some(
+        (l) => l === "agent:review" || l === "agent:rework" || l === "pr_approved" || l === "ai_validating"
+      );
+      if (author && !set.has(author) && !hasActiveMachineLabel) return false;
+      if (lane === "review" && !hasActiveMachineLabel) {
+        const last = cardLastStamp(card);
+        if (last && Date.now() - Date.parse(last) > 12 * 36e5) return false;
+      }
+    }
+  }
+  return true;
 }
 function enteredRecently(c, nowMs, windowMs) {
   const at = cardLastStamp(c);
@@ -426,6 +462,81 @@ function runsInWindow(runs, startMs, endMs) {
     return runEnd >= startMs;
   });
 }
+function percentileMs(values, p) {
+  if (!values.length) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  const idx = Math.min(s.length - 1, Math.max(0, Math.ceil(p / 100 * s.length) - 1));
+  return s[idx];
+}
+function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs) {
+  const tokens = sumTokensMap(tokensMap);
+  const totalTokens = tokens ? tokens.read + tokens.write + tokens.unsplit : 0;
+  const legBuckets = {
+    dev: { leg: "dev", legs: 0, read: 0, write: 0, total: 0 },
+    review: { leg: "review", legs: 0, read: 0, write: 0, total: 0 },
+    rework: { leg: "rework", legs: 0, read: 0, write: 0, total: 0 },
+    other: { leg: "other", legs: 0, read: 0, write: 0, total: 0 }
+  };
+  const perKeyTotals = [];
+  if (tokensMap && typeof tokensMap === "object") {
+    for (const [, rows] of Object.entries(tokensMap)) {
+      if (!Array.isArray(rows) || !rows.length) continue;
+      let keySum = 0;
+      for (const r of rows) {
+        const k = r.leg === "dev" || r.leg === "review" || r.leg === "rework" ? r.leg : "other";
+        const sub = sumTokenRows([r]);
+        const rowSum = sub.read + sub.write + sub.unsplit;
+        legBuckets[k].legs += 1;
+        legBuckets[k].read += sub.read;
+        legBuckets[k].write += sub.write;
+        legBuckets[k].total += rowSum;
+        keySum += rowSum;
+      }
+      if (keySum > 0) perKeyTotals.push(keySum);
+    }
+  }
+  const byLeg = ["dev", "review", "rework", "other"].map((k) => legBuckets[k]).filter((b) => b.legs > 0);
+  const seenPr = /* @__PURE__ */ new Set();
+  const mergedRows = [];
+  for (const it of archiveItems ?? []) {
+    if (seenPr.has(it.num)) continue;
+    seenPr.add(it.num);
+    mergedRows.push({ at: it.at, leadMs: it.leadMs ?? null });
+  }
+  for (const c of snapshotMergedCards) {
+    if (c.pr != null && seenPr.has(c.pr)) continue;
+    if (c.pr != null) seenPr.add(c.pr);
+    const mergedAt = c.mergedAt ?? null;
+    let leadMs = null;
+    if (mergedAt && c.prCreated) {
+      const d = Date.parse(mergedAt) - Date.parse(c.prCreated);
+      if (Number.isFinite(d) && d > 0) leadMs = d;
+    } else if (mergedAt) {
+      const spans = histSpans(c.history ?? [], nowMs, mergedAt);
+      if (spans.length) leadMs = Math.max(0, Date.parse(mergedAt) - spans[0].startMs);
+    }
+    mergedRows.push({ at: mergedAt, leadMs });
+  }
+  const leads = mergedRows.map((r) => r.leadMs).filter((v) => typeof v === "number" && Number.isFinite(v) && v > 0);
+  const dayStats = mergeDayStats(mergedRows, 30, nowMs);
+  const dailyMerges = mergesPerDay(mergedRows, 30, nowMs);
+  return {
+    tokens,
+    totalTokens,
+    byLeg,
+    prItemsCount: perKeyTotals.length,
+    medianTokensPerPr: perKeyTotals.length ? medianMs(perKeyTotals) : null,
+    avgTokensPerPr: perKeyTotals.length ? totalTokens / perKeyTotals.length : null,
+    merged30d: dayStats.total,
+    perDay30d: dayStats.perDay,
+    medianLeadMs: leads.length ? medianMs(leads) : null,
+    avgLeadMs: leads.length ? leads.reduce((a, b) => a + b, 0) / leads.length : null,
+    p90LeadMs: leads.length ? percentileMs(leads, 90) : null,
+    minLeadMs: leads.length ? Math.min(...leads) : null,
+    maxLeadMs: leads.length ? Math.max(...leads) : null,
+    dailyMerges
+  };
+}
 
 // js/src/scripts/proto-board.ts
 var ALL_LANES = [...laneOrder, ...backlogColumns];
@@ -497,6 +608,7 @@ function tokensStream() {
   return st ? tokensStreams[st.factory] ?? null : null;
 }
 function fmtTokens(n) {
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
   if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
   if (n >= 1e3) return Math.round(n / 1e3) + "k";
   return String(n);
@@ -1016,6 +1128,8 @@ function showLaneView() {
   document.getElementById("lane-view").hidden = false;
   document.getElementById("ticket-view").hidden = true;
   document.getElementById("bottleneck-view").hidden = true;
+  const anView = document.getElementById("analytics-view");
+  if (anView) anView.hidden = true;
 }
 function badgeChip(label) {
   const chip = document.createElement("span");
@@ -1280,6 +1394,9 @@ function timelineHue(state) {
 function openTicket(c, laneId) {
   document.getElementById("lane-view").hidden = true;
   document.getElementById("ticket-view").hidden = false;
+  document.getElementById("bottleneck-view").hidden = true;
+  const anView = document.getElementById("analytics-view");
+  if (anView) anView.hidden = true;
   document.getElementById("ticket-eyebrow").textContent = "TICKET \xB7 " + (st?.factory ?? "").toUpperCase() + " \xB7 " + cardKind(c).toUpperCase() + " #" + cardKey(c);
   document.getElementById("ticket-title").textContent = "#" + cardKey(c) + " \u2014 " + (c.title ?? "");
   document.getElementById("ticket-gh").setAttribute("href", cardUrl(c));
@@ -1497,18 +1614,22 @@ function laneCardPairs() {
   return out;
 }
 function stuckNow(pairs, now) {
+  const f = factories[activeIdx];
   const live = pairs.filter((p) => p.lane !== "merged_recent");
+  const pipeline = live.filter((p) => BN_PIPELINE.has(p.lane) && isMachinePipelineCard(p.card, p.lane, f.machineAuthors));
+  const storage = live.filter((p) => !BN_PIPELINE.has(p.lane) && isMachinePipelineCard(p.card, p.lane, f.machineAuthors));
   return [
-    ...stuckCards(live.filter((p) => BN_PIPELINE.has(p.lane)), now, BN_STUCK_MS),
-    ...stuckCards(live.filter((p) => !BN_PIPELINE.has(p.lane)), now, BN_STUCK_STORAGE_MS)
+    ...stuckCards(pipeline, now, BN_STUCK_MS),
+    ...stuckCards(storage, now, BN_STUCK_STORAGE_MS)
   ].sort((a, b) => b.ageMs - a.ageMs);
 }
 function updateBottleneckChip() {
   if (!st) return;
+  const f = factories[activeIdx];
   const now = Date.now();
   const pairs = laneCardPairs();
   const stuck = stuckNow(pairs, now);
-  const errs = errorCards(pairs.filter((p) => p.lane !== "merged_recent"));
+  const errs = errorCards(pairs.filter((p) => p.lane !== "merged_recent" && isMachinePipelineCard(p.card, p.lane, f.machineAuthors)));
   const done = deliveredToday(pairs.map((p) => p.card), now);
   const set = (id, n) => {
     const el2 = document.getElementById(id);
@@ -1556,9 +1677,12 @@ function bnEmpty(box, text) {
 }
 function openBottlenecks() {
   if (!st) return;
+  const f = factories[activeIdx];
   document.getElementById("lane-view").hidden = true;
   document.getElementById("ticket-view").hidden = true;
   document.getElementById("bottleneck-view").hidden = false;
+  const anView = document.getElementById("analytics-view");
+  if (anView) anView.hidden = true;
   modal.hidden = false;
   document.body.style.overflow = "hidden";
   modal.querySelector(".phaseModal__close")?.focus();
@@ -1568,7 +1692,7 @@ function openBottlenecks() {
   const stuck = stuckNow(pairs, now);
   const stuckBox = document.getElementById("bn-stuck-list");
   stuckBox.innerHTML = "";
-  if (!stuck.length) bnEmpty(stuckBox, "Nothing stuck \u2014 every open card moved in the last 45m.");
+  if (!stuck.length) bnEmpty(stuckBox, "Nothing stuck \u2014 every active machine card moved in the last 45m.");
   stuck.slice(0, 8).forEach((sItem) => {
     const card = pairs.find((p) => (p.card.pr ?? p.card.issue) === (sItem.pr ?? sItem.issue) && p.lane === sItem.lane)?.card;
     stuckBox.appendChild(bnRow(sItem.pr, sItem.issue, sItem.title, humanize(sItem.ageMs) + " idle", "is-warn", sItem.lane, card));
@@ -1579,7 +1703,7 @@ function openBottlenecks() {
     more.textContent = "+" + (stuck.length - 8) + " more stuck";
     stuckBox.appendChild(more);
   }
-  const errs = errorCards(pairs.filter((p) => p.lane !== "merged_recent"));
+  const errs = errorCards(pairs.filter((p) => p.lane !== "merged_recent" && isMachinePipelineCard(p.card, p.lane, f.machineAuthors)));
   const errBox = document.getElementById("bn-err-list");
   errBox.innerHTML = "";
   if (!errs.length) bnEmpty(errBox, "No failing checks right now.");
@@ -1626,6 +1750,267 @@ function openBottlenecks() {
     row.appendChild(top);
     row.appendChild(bar);
     flow.appendChild(row);
+  });
+}
+var anBtn = document.getElementById("analytics-btn");
+var anSeq = 0;
+async function fetchFactoryBundle(idx, nowMs) {
+  const f = factories[idx];
+  const snap = await loadFactory(idx).catch(() => null);
+  const repo = snap?.repo ?? "";
+  let tMap = tokensStreams[f.id] ?? null;
+  if (!tMap && repo) {
+    tMap = await fetchJson(`https://raw.githubusercontent.com/${repo}/factory-data/data/${f.tokensAsset}`).then((d) => {
+      const m = d;
+      tokensStreams[f.id] = m;
+      return m;
+    }).catch(() => null);
+  }
+  let arch = archiveCache[f.id] ?? null;
+  if ((!arch || Date.now() - arch.at >= ARCHIVE_TTL_MS) && repo) {
+    const sinceDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1e3).toISOString().slice(0, 10);
+    const q = "https://api.github.com/search/issues?q=" + encodeURIComponent(
+      `repo:${repo} is:pr is:merged ${qualifyAll("author", f.machineAuthors)} merged:>${sinceDate}`
+    ) + "&per_page=100";
+    const parsed = await fetchJson(q).then(mergedArchiveFromSearch).catch(() => null);
+    arch = parsed ? { total: parsed.total, items: parsed.items, at: Date.now() } : { total: null, items: null, at: Date.now() };
+    archiveCache[f.id] = arch;
+  }
+  const mergedCards = snap?.lanes?.merged_recent ?? [];
+  const overview = computeRepoOverview(tMap, arch?.items ?? null, mergedCards, nowMs);
+  return { factory: f, snap, tokensMap: tMap, archive: arch, overview };
+}
+function anChip(k, v, tip) {
+  const chip = document.createElement("div");
+  chip.className = "laneAvg__chip";
+  if (tip) chip.title = tip;
+  const kk = document.createElement("span");
+  kk.className = "laneAvg__k";
+  kk.textContent = k;
+  const vv = document.createElement("span");
+  vv.className = "laneAvg__v";
+  vv.textContent = v;
+  chip.appendChild(kk);
+  chip.appendChild(vv);
+  return chip;
+}
+function anKpi(k, v, sub) {
+  const box = document.createElement("div");
+  box.className = "anKpi";
+  const kk = document.createElement("span");
+  kk.className = "anKpi__k";
+  kk.textContent = k;
+  const vv = document.createElement("span");
+  vv.className = "anKpi__v";
+  vv.textContent = v;
+  box.appendChild(kk);
+  box.appendChild(vv);
+  if (sub) {
+    const ss = document.createElement("span");
+    ss.className = "anKpi__s";
+    ss.textContent = sub;
+    box.appendChild(ss);
+  }
+  return box;
+}
+async function openAnalytics() {
+  const seq = ++anSeq;
+  document.getElementById("lane-view").hidden = true;
+  document.getElementById("ticket-view").hidden = true;
+  document.getElementById("bottleneck-view").hidden = true;
+  const anView = document.getElementById("analytics-view");
+  if (!anView) return;
+  anView.hidden = false;
+  modal.hidden = false;
+  document.body.style.overflow = "hidden";
+  modal.querySelector(".phaseModal__close")?.focus();
+  const summaryEl = document.getElementById("an-summary");
+  const globalBox = document.getElementById("an-global");
+  const tokChart = document.getElementById("an-tokens-chart");
+  const leadChart = document.getElementById("an-lead-chart");
+  const reposBox = document.getElementById("an-repos");
+  summaryEl.textContent = "Loading token streams and 30d merged PR history across " + factories.length + " repositories\u2026";
+  globalBox.innerHTML = "";
+  tokChart.innerHTML = "";
+  leadChart.innerHTML = "";
+  reposBox.innerHTML = "";
+  const nowMs = Date.now();
+  const bundles = await Promise.all(factories.map((_, idx) => fetchFactoryBundle(idx, nowMs)));
+  if (seq !== anSeq || modal.hidden || anView.hidden) return;
+  const grandTotalTokens = bundles.reduce((s, b) => s + b.overview.totalTokens, 0);
+  const grandRead = bundles.reduce((s, b) => s + (b.overview.tokens?.read ?? 0), 0);
+  const grandWrite = bundles.reduce((s, b) => s + (b.overview.tokens?.write ?? 0), 0);
+  const grandLegs = bundles.reduce((s, b) => s + (b.overview.tokens?.legs ?? 0), 0);
+  const grandMerged30d = bundles.reduce((s, b) => s + b.overview.merged30d, 0);
+  const allMedians = bundles.map((b) => b.overview.medianLeadMs).filter((v) => v != null && v > 0);
+  const overallMedLead = allMedians.length ? medianMs(allMedians) : null;
+  summaryEl.textContent = factories.length + " repositories \xB7 " + fmtTokens(grandTotalTokens) + " total tokens across " + grandLegs + " agent legs \xB7 " + grandMerged30d + " PRs merged in the last 30d";
+  globalBox.appendChild(anChip("total tokens (all repos)", fmtTokens(grandTotalTokens), "Read + Write across all published agents-tokens.json streams"));
+  globalBox.appendChild(anChip("read / write", "R " + fmtTokens(grandRead) + " \xB7 W " + fmtTokens(grandWrite), "Read = prompt + cacheRead, Write = completion"));
+  globalBox.appendChild(anChip("agent legs", String(grandLegs), "Total dev / review / rework leg executions recorded"));
+  globalBox.appendChild(anChip("merged (30d)", grandMerged30d + " PRs", "Merged machine PRs in the last 30 days across all repositories"));
+  globalBox.appendChild(anChip("median PR lead", overallMedLead != null ? humanize(overallMedLead) : "\u2014", "Median actual PR lead time (created \u2192 merged)"));
+  const maxRepoTok = Math.max(1, ...bundles.map((b) => b.overview.totalTokens));
+  bundles.forEach((b) => {
+    const ov = b.overview;
+    const row = document.createElement("div");
+    row.className = "anBarRow";
+    const top = document.createElement("div");
+    top.className = "anBarRow__top";
+    const name = document.createElement("span");
+    name.className = "anBarRow__name";
+    const dot = document.createElement("span");
+    dot.className = "board__selectDot";
+    dot.style.background = b.factory.accent;
+    name.appendChild(dot);
+    const nameTxt = document.createElement("span");
+    nameTxt.textContent = b.factory.name;
+    name.appendChild(nameTxt);
+    const meta = document.createElement("span");
+    meta.className = "anBarRow__meta";
+    meta.textContent = ov.tokens ? "R " + fmtTokens(ov.tokens.read) + " \xB7 W " + fmtTokens(ov.tokens.write) + " \xB7 " + ov.tokens.legs + " legs" + (ov.medianTokensPerPr != null ? " \xB7 med/item " + fmtTokens(Math.round(ov.medianTokensPerPr)) : "") + (ov.avgTokensPerPr != null ? " \xB7 avg/item " + fmtTokens(Math.round(ov.avgTokensPerPr)) : "") : "No token stream published yet";
+    const right = document.createElement("span");
+    right.className = "anBarRow__right";
+    right.textContent = ov.totalTokens ? fmtTokens(ov.totalTokens) : "\u2014";
+    top.appendChild(name);
+    top.appendChild(meta);
+    top.appendChild(right);
+    row.appendChild(top);
+    const stack = document.createElement("div");
+    stack.className = "anStack";
+    stack.style.width = ov.totalTokens ? Math.max(6, Math.round(ov.totalTokens / maxRepoTok * 100)) + "%" : "100%";
+    ov.byLeg.forEach((lg) => {
+      const seg = document.createElement("span");
+      seg.className = "anStack__seg hue--" + lg.leg;
+      seg.style.flexGrow = String(Math.max(1, Math.round(lg.total / 1e3)));
+      seg.title = lg.leg + ": " + fmtTokens(lg.total) + " (" + lg.legs + " legs \xB7 R " + fmtTokens(lg.read) + " / W " + fmtTokens(lg.write) + ")";
+      stack.appendChild(seg);
+    });
+    row.appendChild(stack);
+    if (ov.byLeg.length) {
+      const legLine = document.createElement("div");
+      legLine.className = "anLegend";
+      ov.byLeg.forEach((lg) => {
+        const item = document.createElement("span");
+        item.className = "anLegend__item";
+        const d = document.createElement("span");
+        d.className = "anLegend__dot hue--" + lg.leg;
+        const txt = document.createElement("span");
+        const pct = ov.totalTokens ? Math.round(lg.total / ov.totalTokens * 100) : 0;
+        txt.textContent = lg.leg + " " + fmtTokens(lg.total) + " (" + pct + "% \xB7 \xD7" + lg.legs + ")";
+        item.appendChild(d);
+        item.appendChild(txt);
+        legLine.appendChild(item);
+      });
+      row.appendChild(legLine);
+    }
+    tokChart.appendChild(row);
+  });
+  const maxLead = Math.max(
+    1,
+    ...bundles.flatMap((b) => [b.overview.medianLeadMs ?? 0, b.overview.avgLeadMs ?? 0, b.overview.p90LeadMs ?? 0])
+  );
+  bundles.forEach((b) => {
+    const ov = b.overview;
+    const row = document.createElement("div");
+    row.className = "anBarRow";
+    const top = document.createElement("div");
+    top.className = "anBarRow__top";
+    const name = document.createElement("span");
+    name.className = "anBarRow__name";
+    const dot = document.createElement("span");
+    dot.className = "board__selectDot";
+    dot.style.background = b.factory.accent;
+    name.appendChild(dot);
+    const nameTxt = document.createElement("span");
+    nameTxt.textContent = b.factory.name;
+    name.appendChild(nameTxt);
+    const meta = document.createElement("span");
+    meta.className = "anBarRow__meta";
+    meta.textContent = ov.merged30d ? ov.merged30d + " PRs (30d) \xB7 " + ov.perDay30d.toFixed(1) + "/day" + (ov.minLeadMs != null && ov.maxLeadMs != null ? " \xB7 range " + humanize(ov.minLeadMs) + " \u2192 " + humanize(ov.maxLeadMs) : "") : "No merged PRs with timestamps in 30d window";
+    const right = document.createElement("span");
+    right.className = "anBarRow__right";
+    right.textContent = ov.medianLeadMs != null ? "med " + humanize(ov.medianLeadMs) : "\u2014";
+    top.appendChild(name);
+    top.appendChild(meta);
+    top.appendChild(right);
+    row.appendChild(top);
+    const bars = document.createElement("div");
+    bars.className = "anLeadBars";
+    const lines = [
+      ["Median", ov.medianLeadMs, "is-med"],
+      ["Average", ov.avgLeadMs, "is-avg"],
+      ["P90", ov.p90LeadMs, "is-p90"]
+    ];
+    lines.forEach(([lbl, val, cls]) => {
+      const line = document.createElement("div");
+      line.className = "anLeadLine";
+      const lEl = document.createElement("span");
+      lEl.className = "anLeadLine__lbl";
+      lEl.textContent = lbl;
+      const track = document.createElement("div");
+      track.className = "anLeadLine__track";
+      const fill = document.createElement("span");
+      fill.className = "anLeadLine__fill " + cls;
+      fill.style.width = val != null && val > 0 ? Math.max(3, Math.round(val / maxLead * 100)) + "%" : "0%";
+      track.appendChild(fill);
+      const vEl = document.createElement("span");
+      vEl.className = "anLeadLine__val";
+      vEl.textContent = val != null ? humanize(val) : "\u2014";
+      line.appendChild(lEl);
+      line.appendChild(track);
+      line.appendChild(vEl);
+      bars.appendChild(line);
+    });
+    row.appendChild(bars);
+    leadChart.appendChild(row);
+  });
+  bundles.forEach((b) => {
+    const ov = b.overview;
+    const card = document.createElement("div");
+    card.className = "anCard";
+    const head = document.createElement("div");
+    head.className = "anCard__head";
+    const dot = document.createElement("span");
+    dot.className = "board__selectDot";
+    dot.style.background = b.factory.accent;
+    const title = document.createElement("h3");
+    title.className = "anCard__title";
+    title.textContent = b.factory.name;
+    const sub = document.createElement("span");
+    sub.className = "anCard__sub";
+    sub.textContent = ov.merged30d + " merged \xB7 30d";
+    head.appendChild(dot);
+    head.appendChild(title);
+    head.appendChild(sub);
+    card.appendChild(head);
+    const kpis = document.createElement("div");
+    kpis.className = "anCard__kpis";
+    kpis.appendChild(anKpi("Total Tokens", ov.totalTokens ? fmtTokens(ov.totalTokens) : "\u2014", ov.tokens ? "R " + fmtTokens(ov.tokens.read) + " / W " + fmtTokens(ov.tokens.write) : "no stream"));
+    kpis.appendChild(anKpi("Tokens / Item", ov.medianTokensPerPr != null ? fmtTokens(Math.round(ov.medianTokensPerPr)) + " med" : "\u2014", ov.avgTokensPerPr != null ? "avg " + fmtTokens(Math.round(ov.avgTokensPerPr)) + " (" + ov.prItemsCount + " items)" : "\u2014"));
+    kpis.appendChild(anKpi("PR Lead (Med)", ov.medianLeadMs != null ? humanize(ov.medianLeadMs) : "\u2014", ov.avgLeadMs != null ? "avg " + humanize(ov.avgLeadMs) : "\u2014"));
+    kpis.appendChild(anKpi("PR Lead (P90)", ov.p90LeadMs != null ? humanize(ov.p90LeadMs) : "\u2014", ov.minLeadMs != null && ov.maxLeadMs != null ? humanize(ov.minLeadMs) + " .. " + humanize(ov.maxLeadMs) : "\u2014"));
+    card.appendChild(kpis);
+    const maxD = Math.max(1, ...ov.dailyMerges.map((d) => d.n));
+    const sparkWrap = document.createElement("div");
+    const spark = document.createElement("div");
+    spark.className = "arcSpark";
+    spark.style.minWidth = "0";
+    spark.style.height = "38px";
+    ov.dailyMerges.forEach((d) => {
+      const bar = document.createElement("span");
+      bar.className = "arcSpark__bar";
+      bar.style.height = d.n ? Math.max(10, Math.round(d.n / maxD * 100)) + "%" : "2px";
+      bar.title = d.date + " \xB7 " + d.n + " merge" + (d.n === 1 ? "" : "s");
+      spark.appendChild(bar);
+    });
+    const axis = document.createElement("div");
+    axis.className = "arcSpark__axis";
+    axis.innerHTML = "<span>" + ov.dailyMerges[0].date + "</span><span>" + ov.perDay30d.toFixed(1) + " PRs/day</span><span>" + ov.dailyMerges[ov.dailyMerges.length - 1].date + "</span>";
+    sparkWrap.appendChild(spark);
+    sparkWrap.appendChild(axis);
+    card.appendChild(sparkWrap);
+    reposBox.appendChild(card);
   });
 }
 function setActive(i) {
@@ -1763,6 +2148,14 @@ bnBtn.addEventListener("click", () => {
   else closeModal();
 });
 document.getElementById("bn-back").onclick = () => closeModal();
+if (anBtn) {
+  anBtn.addEventListener("click", () => {
+    if (modal.hidden || document.getElementById("analytics-view")?.hidden) openAnalytics();
+    else closeModal();
+  });
+}
+var anBack = document.getElementById("an-back");
+if (anBack) anBack.onclick = () => closeModal();
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !modal.hidden) closeModal();
 });

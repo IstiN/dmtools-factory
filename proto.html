@@ -37,6 +37,10 @@
         </div>
         <span class="board__hudSeq board__hudTokens" id="token-totals" title="Token spend across all cards · read = prompt + cache, write = completion">TOKENS —</span>
         <span class="board__hudSeq" id="tick-status">…</span>
+        <button class="board__bnBtn board__anBtn" id="analytics-btn" type="button" aria-haspopup="dialog" title="Cross-repository analytics — tokens, median &amp; actual PR lead times, throughput">
+          <svg class="iconIco" viewBox="0 0 16 16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 13.5h11M4.5 11V7.5M8 11V4M11.5 11V6"/></g></svg>
+          <span class="board__bnLabel">ANALYTICS</span>
+        </button>
         <button class="board__bnBtn" id="bottleneck-btn" type="button" aria-haspopup="dialog" title="Bottlenecks — stuck items, failing checks, delivered today">
           <span class="board__bnLabel">BOTTLENECKS</span>
           <span class="board__bnStat is-stuck" title="stuck &gt; 45m no movement">
@@ -158,6 +162,23 @@
             <div id="bn-flow"></div>
           </section>
         </div>
+      </div>
+
+      <div id="analytics-view" hidden>
+        <button class="phaseModal__back" type="button" id="an-back">
+          <svg class="iconIco" viewBox="0 0 16 16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3.5L3.5 8 8 12.5M3.5 8H13"/></g></svg>
+          <span>Back to board</span>
+        </button>
+        <p class="phaseModal__eyebrow" id="an-eyebrow">CROSS-REPOSITORY ANALYTICS · ALL FACTORIES</p>
+        <h2 class="phaseModal__title">Repository Analytics · Tokens &amp; PR Timings</h2>
+        <p class="phaseModal__summary" id="an-summary">Aggregating token streams, median &amp; actual PR lead times across repositories…</p>
+        <div class="laneAvg" id="an-global"></div>
+        <p class="phaseModal__sectionLabel">Token spend &amp; leg breakdown · by repository</p>
+        <div class="anCompare" id="an-tokens-chart"></div>
+        <p class="phaseModal__sectionLabel">PR lead time (median · average · P90 · range) · 30d actuals</p>
+        <div class="anCompare" id="an-lead-chart"></div>
+        <p class="phaseModal__sectionLabel">Repository cards · throughput, 30d sparkline &amp; per-leg tokens</p>
+        <div class="anRepoGrid" id="an-repos"></div>
       </div>
       </div>
 

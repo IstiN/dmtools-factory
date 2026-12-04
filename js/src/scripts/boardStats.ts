@@ -16,12 +16,18 @@ export type HistoryEntry = { state: string; at?: string };
 export type StatCard = {
   pr?: number;
   issue?: number;
-  checks?: { verdict?: string; conclusion?: string } | null;
+  author?: string | null;
+  assignee?: string | null;
+  labels?: string[];
+  checks?: { verdict?: string; conclusion?: string; at?: string; runStartedAt?: string; updatedAt?: string } | null;
   title?: string;
   branch?: string;
   devStartedAt?: string;
   approvedAt?: string;
+  reviewedAt?: string;
+  validatingAt?: string;
   prCreated?: string;
+  mergedAt?: string;
   queuePos?: number | null;
   history?: HistoryEntry[];
   tokens?: TokenRow[];
@@ -136,10 +142,63 @@ export function mergedArchiveFromSearch(json: unknown): MergedArchive | null {
 /** Latest timestamp we can attribute to a card, or null. */
 export function cardLastStamp(c: StatCard): string | null {
   const h = c.history ?? [];
-  const stamps = [c.devStartedAt, c.approvedAt, h.length ? h[h.length - 1].at : undefined, c.prCreated];
+  const t = c.tokens ?? [];
+  const stamps = [
+    c.devStartedAt,
+    c.approvedAt,
+    c.reviewedAt,
+    c.validatingAt,
+    h.length ? h[h.length - 1].at : undefined,
+    t.length ? t[t.length - 1].at ?? undefined : undefined,
+    c.checks?.updatedAt,
+    c.checks?.runStartedAt,
+    c.checks?.at,
+    c.prCreated,
+  ];
   const found = stamps.filter((s): s is string => typeof s === 'string' && !Number.isNaN(Date.parse(s)));
   if (!found.length) return null;
   return found.sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+}
+
+/**
+ * Is this card currently owned/actionable by the factory machine in `lane`?
+ *
+ * - A `blocked` label is an explicit owner hold — not stuck in the pipeline.
+ * - In `development`, an unassigned issue whose historyalready returned to
+ *   `queued` is waiting in the queue, not an active dev stall.
+ * - When `machineAuthors` is provided: PRs authored by external humans (not in
+ *   `machineAuthors` and without an active `agent:*` / `pr_approved` /
+ *   `ai_validating` handoff) are guest/manual PRs, not machine bottlenecks.
+ */
+export function isMachinePipelineCard(
+  card: StatCard,
+  lane: string,
+  machineAuthors?: readonly string[],
+): boolean {
+  const labels = card.labels ?? [];
+  if (labels.includes('blocked')) return false;
+  if (lane === 'development') {
+    const h = card.history ?? [];
+    const lastState = h.length ? h[h.length - 1].state : '';
+    if (!card.assignee && lastState === 'queued') return false;
+  }
+  if (machineAuthors && machineAuthors.length) {
+    const set = new Set(machineAuthors.map((a) => a.toLowerCase()));
+    if (card.pr != null) {
+      const author = (card.author ?? '').toLowerCase();
+      const hasActiveMachineLabel = labels.some((l) =>
+        l === 'agent:review' || l === 'agent:rework' || l === 'pr_approved' || l === 'ai_validating'
+      );
+      if (author && !set.has(author) && !hasActiveMachineLabel) return false;
+      // A machine-authored PR sitting in `review` for >12h without any active
+      // agent/validation/approval label is a draft/abandoned PR parked by the owner.
+      if (lane === 'review' && !hasActiveMachineLabel) {
+        const last = cardLastStamp(card);
+        if (last && Date.now() - Date.parse(last) > 12 * 3600000) return false;
+      }
+    }
+  }
+  return true;
 }
 
 function enteredRecently(c: StatCard, nowMs: number, windowMs: number): boolean {
@@ -569,4 +628,126 @@ export function runsInWindow(runs: WorkflowRun[], startMs: number, endMs: number
     const runEnd = r.endMs ?? Number.MAX_SAFE_INTEGER;
     return runEnd >= startMs;
   });
+}
+
+/* ---------------- cross-repository analytics (tokens, lead times, leg breakdown) ---------------- */
+
+export type LegTokenBreak = {
+  leg: 'dev' | 'review' | 'rework' | 'other';
+  legs: number;
+  read: number;
+  write: number;
+  total: number;
+};
+
+export type RepoOverviewStats = {
+  tokens: TokenTotals | null;
+  totalTokens: number;
+  byLeg: LegTokenBreak[];
+  prItemsCount: number;
+  medianTokensPerPr: number | null;
+  avgTokensPerPr: number | null;
+  merged30d: number;
+  perDay30d: number;
+  medianLeadMs: number | null;
+  avgLeadMs: number | null;
+  p90LeadMs: number | null;
+  minLeadMs: number | null;
+  maxLeadMs: number | null;
+  dailyMerges: { date: string; n: number }[];
+};
+
+export function percentileMs(values: number[], p: number): number {
+  if (!values.length) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  const idx = Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1));
+  return s[idx];
+}
+
+/** Compute comprehensive token & actual PR lead-time statistics for one repository. */
+export function computeRepoOverview(
+  tokensMap: Record<string, TokenRow[]> | null,
+  archiveItems: ArchiveRow[] | null,
+  snapshotMergedCards: StatCard[],
+  nowMs: number,
+): RepoOverviewStats {
+  const tokens = sumTokensMap(tokensMap);
+  const totalTokens = tokens ? tokens.read + tokens.write + tokens.unsplit : 0;
+
+  const legBuckets: Record<'dev' | 'review' | 'rework' | 'other', LegTokenBreak> = {
+    dev: { leg: 'dev', legs: 0, read: 0, write: 0, total: 0 },
+    review: { leg: 'review', legs: 0, read: 0, write: 0, total: 0 },
+    rework: { leg: 'rework', legs: 0, read: 0, write: 0, total: 0 },
+    other: { leg: 'other', legs: 0, read: 0, write: 0, total: 0 },
+  };
+  const perKeyTotals: number[] = [];
+
+  if (tokensMap && typeof tokensMap === 'object') {
+    for (const [, rows] of Object.entries(tokensMap)) {
+      if (!Array.isArray(rows) || !rows.length) continue;
+      let keySum = 0;
+      for (const r of rows) {
+        const k = (r.leg === 'dev' || r.leg === 'review' || r.leg === 'rework') ? r.leg : 'other';
+        const sub = sumTokenRows([r]);
+        const rowSum = sub.read + sub.write + sub.unsplit;
+        legBuckets[k].legs += 1;
+        legBuckets[k].read += sub.read;
+        legBuckets[k].write += sub.write;
+        legBuckets[k].total += rowSum;
+        keySum += rowSum;
+      }
+      if (keySum > 0) perKeyTotals.push(keySum);
+    }
+  }
+
+  const byLeg = (['dev', 'review', 'rework', 'other'] as const)
+    .map((k) => legBuckets[k])
+    .filter((b) => b.legs > 0);
+
+  // Combine 30d archive items with 24h snapshot merged cards (deduped by PR number)
+  const seenPr = new Set<number>();
+  const mergedRows: { at: string | null; leadMs: number | null }[] = [];
+  for (const it of archiveItems ?? []) {
+    if (seenPr.has(it.num)) continue;
+    seenPr.add(it.num);
+    mergedRows.push({ at: it.at, leadMs: it.leadMs ?? null });
+  }
+  for (const c of snapshotMergedCards) {
+    if (c.pr != null && seenPr.has(c.pr)) continue;
+    if (c.pr != null) seenPr.add(c.pr);
+    const mergedAt = c.mergedAt ?? null;
+    let leadMs: number | null = null;
+    if (mergedAt && c.prCreated) {
+      const d = Date.parse(mergedAt) - Date.parse(c.prCreated);
+      if (Number.isFinite(d) && d > 0) leadMs = d;
+    } else if (mergedAt) {
+      const spans = histSpans(c.history ?? [], nowMs, mergedAt);
+      if (spans.length) leadMs = Math.max(0, Date.parse(mergedAt) - spans[0].startMs);
+    }
+    mergedRows.push({ at: mergedAt, leadMs });
+  }
+
+  const leads = mergedRows
+    .map((r) => r.leadMs)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+
+  const dayStats = mergeDayStats(mergedRows, 30, nowMs);
+  const dailyMerges = mergesPerDay(mergedRows, 30, nowMs);
+
+  return {
+    tokens,
+    totalTokens,
+    byLeg,
+    prItemsCount: perKeyTotals.length,
+    medianTokensPerPr: perKeyTotals.length ? medianMs(perKeyTotals) : null,
+    avgTokensPerPr: perKeyTotals.length ? totalTokens / perKeyTotals.length : null,
+    merged30d: dayStats.total,
+    perDay30d: dayStats.perDay,
+    medianLeadMs: leads.length ? medianMs(leads) : null,
+    avgLeadMs: leads.length ? leads.reduce((a, b) => a + b, 0) / leads.length : null,
+    p90LeadMs: leads.length ? percentileMs(leads, 90) : null,
+    minLeadMs: leads.length ? Math.min(...leads) : null,
+    maxLeadMs: leads.length ? Math.max(...leads) : null,
+    dailyMerges,
+  };
 }
