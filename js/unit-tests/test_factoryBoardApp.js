@@ -106,3 +106,18 @@ suite('factoryBoardApp — header global Σ$ pill (gh-825)', function () {
       'no costs in the snapshot → no pill, never a lying $0.00');
   });
 });
+
+suite('protoBoard — tokensAsset and issue-anchored PR tokens', function () {
+  var PROTO_SRC = file_read({ path: 'js/proto-board.js' });
+
+  test('all factories point tokensAsset at agents-tokens.json (published by factory-token-burn)', function () {
+    assert.notContains(PROTO_SRC, 'fa-tokens.json');
+    assert.notContains(PROTO_SRC, 'dart-tokens.json');
+    assert.contains(PROTO_SRC, 'tokensAsset: "agents-tokens.json"');
+  });
+
+  test('tokensFor resolves and merges linked issue-<N> token rows onto PR cards', function () {
+    assert.contains(PROTO_SRC, 'function linkedIssueKey(card)');
+    assert.contains(PROTO_SRC, 'const ik = linkedIssueKey(card);');
+  });
+});

@@ -5,7 +5,7 @@ var factories = [
     name: "flutter_agent_harness",
     accent: "#22d3ee",
     stateUrl: "https://raw.githubusercontent.com/IstiN/flutter_agent_harness/factory-data/data/fa-state.json",
-    tokensAsset: "fa-tokens.json",
+    tokensAsset: "agents-tokens.json",
     machineAuthors: ["ai-teammate", "vabhzw17eg2qu4m9-bit"]
   },
   {
@@ -13,7 +13,7 @@ var factories = [
     name: "dmtools-dart",
     accent: "#34d399",
     stateUrl: "https://raw.githubusercontent.com/epam/dmtools-dart/factory-data/data/dart-state.json",
-    tokensAsset: "dart-tokens.json",
+    tokensAsset: "agents-tokens.json",
     machineAuthors: ["ai-teammate", "vabhzw17eg2qu4m9-bit"]
   },
   {
@@ -233,9 +233,24 @@ function tokensKey(card) {
   if (card.issue != null) return "issue-" + card.issue;
   return null;
 }
+function linkedIssueKey(card) {
+  if (card.pr == null) return null;
+  const text = `${card.branch ?? ""}
+${card.title ?? ""}`;
+  const m = /(?:^|[^a-z0-9])gh-0*(\d+)/i.exec(text);
+  return m ? "issue-" + parseInt(m[1], 10) : null;
+}
 function tokensFor(card, stream) {
-  const k = tokensKey(card);
-  if (stream && k && stream[k]) return stream[k];
+  if (stream) {
+    const k = tokensKey(card);
+    const ik = linkedIssueKey(card);
+    const primary = k && Array.isArray(stream[k]) ? stream[k] : null;
+    const linked = ik && ik !== k && Array.isArray(stream[ik]) ? stream[ik] : null;
+    if (primary && linked) {
+      return [...linked, ...primary].sort((a, b) => String(a.at ?? "").localeCompare(String(b.at ?? "")));
+    }
+    if (primary || linked) return primary ?? linked ?? [];
+  }
   return card.tokens ?? [];
 }
 function mergesPerDay(items, days, nowMs) {
