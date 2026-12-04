@@ -249,9 +249,34 @@ function tokensFor(card, stream) {
     if (primary && linked) {
       return [...linked, ...primary].sort((a, b) => String(a.at ?? "").localeCompare(String(b.at ?? "")));
     }
-    if (primary || linked) return primary ?? linked ?? [];
+    if (primary && primary.length) return primary;
+    if (linked && linked.length) return linked;
   }
   return card.tokens ?? [];
+}
+function rowTotalTokens(t) {
+  const prompt = typeof t.prompt === "number" ? t.prompt : null;
+  const completion = typeof t.completion === "number" ? t.completion : null;
+  const cacheRaw = t.cacheRead == null ? t.cache_read : t.cacheRead;
+  const cacheRead = typeof cacheRaw === "number" ? cacheRaw : typeof cacheRaw === "string" && cacheRaw !== "" && !Number.isNaN(+cacheRaw) ? +cacheRaw : 0;
+  if (prompt == null && completion == null) return typeof t.total === "number" ? t.total : 0;
+  return (prompt ?? 0) + cacheRead + (completion ?? 0);
+}
+function reworkLoopsOf(card, tokens) {
+  const reworkLegs = tokens.filter((t) => t.leg === "rework").length;
+  const reviewLegs = tokens.filter((t) => t.leg === "review").length;
+  let maxRound = 0;
+  for (const l of card.labels ?? []) {
+    const m = /^review-round-(\d+)$/i.exec(l);
+    if (m) maxRound = Math.max(maxRound, parseInt(m[1], 10));
+  }
+  const reviewVisits = (card.history ?? []).filter((e) => e.state === "review").length;
+  return Math.max(
+    reworkLegs,
+    Math.max(0, reviewLegs - 1),
+    Math.max(0, maxRound - 1),
+    Math.max(0, reviewVisits - 1)
+  );
 }
 function mergesPerDay(items, days, nowMs) {
   const out = [];
@@ -333,12 +358,66 @@ function workflowRuns(json) {
       id: r.id,
       // run names come from upstream workflows — strip emoji per the no-glyph rule
       name: typeof r.name === "string" ? r.name.replace(/[^\x20-\x7E]/g, "").trim() : "run",
+      displayTitle: typeof r.display_title === "string" ? r.display_title : "",
       startedMs,
       endMs: Number.isFinite(endMs) ? endMs : null,
       url: typeof r.html_url === "string" ? r.html_url : "https://github.com/"
     });
   }
   return out;
+}
+function teammateLegTimings(runs, card, nowMs) {
+  const anchors = /* @__PURE__ */ new Set();
+  if (card.pr != null) anchors.add("pr-" + card.pr);
+  if (card.issue != null) anchors.add("gh-" + card.issue);
+  const ik = linkedIssueKey(card);
+  if (ik && ik.startsWith("issue-")) anchors.add("gh-" + ik.slice("issue-".length));
+  if (!anchors.size) return { items: [], groups: [] };
+  const matched = [];
+  for (const r of runs) {
+    const title = r.displayTitle || r.name || "";
+    const legMatch = /\b(dev|review|rework)\b/i.exec(title);
+    if (!legMatch) continue;
+    const leg = legMatch[1].toLowerCase();
+    let hitAnchor = null;
+    for (const a of anchors) {
+      const re = new RegExp("(?:^|[^a-z0-9])" + a.replace("-", "[-#]") + "(?:$|[^0-9])", "i");
+      if (re.test(title)) {
+        hitAnchor = a;
+        break;
+      }
+    }
+    if (!hitAnchor) continue;
+    matched.push({ leg, run: r, anchor: hitAnchor });
+  }
+  matched.sort((a, b) => a.run.startedMs - b.run.startedMs);
+  const counts = { dev: 0, review: 0, rework: 0 };
+  const items = matched.map(({ leg, run, anchor }) => {
+    counts[leg] += 1;
+    const running = run.endMs == null;
+    const end = run.endMs ?? nowMs;
+    const durMs = Math.max(0, end - run.startedMs);
+    return {
+      leg,
+      index: counts[leg],
+      id: run.id,
+      startedMs: run.startedMs,
+      endMs: run.endMs,
+      durMs,
+      running,
+      url: run.url,
+      anchor
+    };
+  });
+  const order = ["dev", "review", "rework"];
+  const groups = [];
+  for (const leg of order) {
+    const legRuns = items.filter((it) => it.leg === leg);
+    if (!legRuns.length) continue;
+    const totalMs = legRuns.reduce((s, r) => s + r.durMs, 0);
+    groups.push({ leg, runs: legRuns, totalMs, avgMs: totalMs / legRuns.length });
+  }
+  return { items, groups };
 }
 function runsInWindow(runs, startMs, endMs) {
   return runs.filter((r) => {
@@ -410,7 +489,8 @@ function cardLastAt(c) {
   return (h.length ? h[h.length - 1].at : void 0) ?? c.prCreated ?? c.devStartedAt ?? null;
 }
 function cardTokens(c) {
-  return tokensFor(c, tokensStream()).reduce((n, t) => n + (t.total ?? 0), 0);
+  const agg = tokenTotals([{ tokens: tokensFor(c, tokensStream()) }]);
+  return agg.read + agg.write + agg.unsplit;
 }
 var tokensStreams = {};
 function tokensStream() {
@@ -1017,6 +1097,132 @@ async function fetchRuns(sha) {
     return null;
   }
 }
+var teammateRunsCache = /* @__PURE__ */ new Map();
+async function fetchTeammateRuns() {
+  const repo = st?.repo ?? "";
+  if (!repo) return null;
+  const hit = teammateRunsCache.get(repo);
+  if (hit && Date.now() - hit.at < RUNS_TTL_MS) return hit.failed ? null : hit.runs;
+  try {
+    const res = await fetch("https://api.github.com/repos/" + repo + "/actions/workflows/ai-teammate.yml/runs?per_page=100", { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const runs = workflowRuns(await res.json());
+    teammateRunsCache.set(repo, { runs, at: Date.now(), failed: false });
+    return runs;
+  } catch {
+    teammateRunsCache.set(repo, { runs: [], at: Date.now(), failed: true });
+    return null;
+  }
+}
+function renderLegTimings(box, groups, fallbackTokens) {
+  box.innerHTML = "";
+  if (!groups.length) {
+    if (!fallbackTokens.length) {
+      const p = document.createElement("p");
+      p.className = "phaseModal__empty";
+      p.textContent = "No agent leg runs recorded for this card yet.";
+      box.appendChild(p);
+      return;
+    }
+    const counts = {};
+    fallbackTokens.forEach((t) => {
+      const k = t.leg || "leg";
+      (counts[k] = counts[k] ?? []).push(t);
+    });
+    Object.entries(counts).forEach(([leg, rows]) => {
+      const row = document.createElement("div");
+      row.className = "tkFlow";
+      const rowTop = document.createElement("div");
+      rowTop.className = "tkFlow__row";
+      const label = document.createElement("span");
+      label.className = "tkFlow__label";
+      label.textContent = leg;
+      const visits = document.createElement("span");
+      visits.className = "tkFlow__visits";
+      visits.textContent = "\xD7" + rows.length;
+      rowTop.appendChild(label);
+      rowTop.appendChild(visits);
+      const itemsWrap = document.createElement("div");
+      itemsWrap.className = "tkLegItems";
+      rows.forEach((r, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "tkLegChip";
+        const idxEl = document.createElement("span");
+        idxEl.className = "tkLegChip__idx";
+        idxEl.textContent = leg + " #" + (idx + 1);
+        const whenEl = document.createElement("span");
+        whenEl.className = "tkLegChip__when";
+        whenEl.textContent = r.at ? r.at.slice(5, 16).replace("T", " ") : "\u2014";
+        chip.appendChild(idxEl);
+        chip.appendChild(whenEl);
+        itemsWrap.appendChild(chip);
+      });
+      row.appendChild(rowTop);
+      row.appendChild(itemsWrap);
+      box.appendChild(row);
+    });
+    return;
+  }
+  const maxTotal = Math.max(1, ...groups.map((g) => g.totalMs));
+  groups.forEach((g) => {
+    const row = document.createElement("div");
+    row.className = "tkFlow";
+    const rowTop = document.createElement("div");
+    rowTop.className = "tkFlow__row";
+    const label = document.createElement("span");
+    label.className = "tkFlow__label";
+    label.textContent = g.leg;
+    const visits = document.createElement("span");
+    visits.className = "tkFlow__visits";
+    visits.textContent = g.runs.length > 1 ? "\xD7" + g.runs.length : "\xD71";
+    const avg = document.createElement("span");
+    avg.className = "tkFlow__avg";
+    avg.title = "average duration per " + g.leg + " leg";
+    avg.textContent = "avg " + humanize(g.avgMs);
+    const total = document.createElement("span");
+    total.className = "tkFlow__total";
+    total.title = "sum of all " + g.leg + " legs";
+    total.textContent = "\u03A3 " + humanize(g.totalMs);
+    rowTop.appendChild(label);
+    rowTop.appendChild(visits);
+    rowTop.appendChild(avg);
+    rowTop.appendChild(total);
+    const bar = document.createElement("div");
+    bar.className = "tkFlow__bar";
+    const fill = document.createElement("span");
+    fill.className = "hue--" + g.leg;
+    fill.style.width = Math.max(4, Math.round(g.totalMs / maxTotal * 100)) + "%";
+    bar.appendChild(fill);
+    const itemsWrap = document.createElement("div");
+    itemsWrap.className = "tkLegItems";
+    g.runs.forEach((r) => {
+      const a = document.createElement("a");
+      a.className = "tkLegChip";
+      a.href = r.url;
+      a.target = "_blank";
+      a.rel = "noopener";
+      const hh = new Date(r.startedMs).toISOString().slice(11, 16);
+      a.title = g.leg + " #" + r.index + " (" + r.anchor + ") \xB7 " + humanize(r.durMs) + (r.running ? " (running)" : "") + " \xB7 started " + hh + " UTC \u2014 open GitHub Actions run";
+      const idxEl = document.createElement("span");
+      idxEl.className = "tkLegChip__idx";
+      idxEl.textContent = g.leg + " #" + r.index;
+      const durEl = document.createElement("span");
+      durEl.className = "tkLegChip__dur";
+      durEl.textContent = humanize(r.durMs) + (r.running ? "\u2026" : "");
+      const whenEl = document.createElement("span");
+      whenEl.className = "tkLegChip__when";
+      whenEl.textContent = hh;
+      a.appendChild(idxEl);
+      a.appendChild(durEl);
+      a.appendChild(whenEl);
+      itemsWrap.appendChild(a);
+    });
+    row.appendChild(rowTop);
+    row.appendChild(bar);
+    row.appendChild(itemsWrap);
+    box.appendChild(row);
+  });
+}
 function runLink(r) {
   const a = document.createElement("a");
   a.className = "tkRuns__link";
@@ -1204,6 +1410,17 @@ function openTicket(c, laneId) {
   const tokensBox = document.getElementById("ticket-tokens");
   tokensBox.innerHTML = "";
   const tokens = tokensFor(c, tokensStream());
+  const legsBox = document.getElementById("ticket-legs");
+  if (legsBox) {
+    renderLegTimings(legsBox, [], tokens);
+    fetchTeammateRuns().then((tmRuns) => {
+      if (modal.hidden) return;
+      if (tmRuns) {
+        const { groups } = teammateLegTimings(tmRuns, c, Date.now());
+        renderLegTimings(legsBox, groups, tokens);
+      }
+    });
+  }
   if (!tokens.length) {
     const p = document.createElement("p");
     p.className = "phaseModal__empty";
@@ -1220,12 +1437,13 @@ function openTicket(c, laneId) {
       const tr = document.createElement("tr");
       const splitless = t.prompt == null && t.completion == null;
       const read = (t.prompt ?? 0) + (t.cacheRead ?? 0);
+      const rowTotal = rowTotalTokens(t);
       const cells = [
         t.leg,
         t.model ?? "\u2014",
         splitless ? "\u2014" : fmtTokens(read),
         splitless ? "\u2014" : fmtTokens(t.completion ?? 0),
-        fmtTokens(t.total ?? 0),
+        fmtTokens(rowTotal),
         t.cacheRead ? fmtTokens(t.cacheRead) : "\u2014"
       ];
       cells.forEach((v) => {
@@ -1238,17 +1456,13 @@ function openTicket(c, laneId) {
     table.appendChild(tbody);
     tokensBox.appendChild(table);
     const agg = tokenTotals([{ tokens }]);
+    const totalSum = agg.read + agg.write + agg.unsplit;
     const total = document.createElement("p");
     total.className = "phaseModal__empty";
-    total.textContent = "Total: " + fmtTokens(cardTokens(c)) + " tokens across " + tokens.length + " legs \xB7 R " + fmtTokens(agg.read) + " / W " + fmtTokens(agg.write) + (agg.unsplit ? " / +" + fmtTokens(agg.unsplit) + " unsplit" : "") + " \xB7 model " + (tokens[tokens.length - 1]?.model ?? "\u2014");
+    total.textContent = "Total: " + fmtTokens(totalSum) + " tokens across " + tokens.length + " legs \xB7 R " + fmtTokens(agg.read) + " / W " + fmtTokens(agg.write) + (agg.unsplit ? " / +" + fmtTokens(agg.unsplit) + " unsplit" : "") + " \xB7 model " + (tokens[tokens.length - 1]?.model ?? "\u2014");
     tokensBox.appendChild(total);
   }
-  let rework = 0;
-  const seenStates = [];
-  (c.history ?? []).forEach((e) => {
-    if (seenStates.includes(e.state)) rework += 1;
-    else seenStates.push(e.state);
-  });
+  const rework = reworkLoopsOf(c, tokens);
   const stats = document.getElementById("ticket-stats");
   stats.innerHTML = "";
   const totalMs = spans.length ? spans[spans.length - 1].endMs - spans[0].startMs : null;

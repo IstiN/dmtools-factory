@@ -120,4 +120,21 @@ suite('protoBoard — tokensAsset and issue-anchored PR tokens', function () {
     assert.contains(PROTO_SRC, 'function linkedIssueKey(card)');
     assert.contains(PROTO_SRC, 'const ik = linkedIssueKey(card);');
   });
+
+  test('cardTokens and rowTotalTokens include cacheRead so Total equals Read + Write', function () {
+    assert.contains(PROTO_SRC, 'function rowTotalTokens(t)');
+    assert.contains(PROTO_SRC, 'return agg.read + agg.write + agg.unsplit;');
+    assert.contains(PROTO_SRC, 'const totalSum = agg.read + agg.write + agg.unsplit;');
+  });
+
+  test('reworkLoopsOf counts actual rework loops instead of raw state-transition duplicates', function () {
+    assert.contains(PROTO_SRC, 'function reworkLoopsOf(card, tokens)');
+    assert.contains(PROTO_SRC, 'const rework = reworkLoopsOf(c, tokens);');
+  });
+
+  test('teammateLegTimings renders individual and summed dev / review / rework leg timings', function () {
+    assert.contains(PROTO_SRC, 'function teammateLegTimings(runs, card, nowMs)');
+    assert.contains(PROTO_SRC, 'function renderLegTimings(box, groups, fallbackTokens)');
+    assert.contains(PROTO_SRC, 'actions/workflows/ai-teammate.yml/runs');
+  });
 });

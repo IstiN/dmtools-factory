@@ -5,8 +5,10 @@ import { factories, laneOrder, backlogColumns, badgeLabels, terminals, mixColor,
 import {
   tokenTotals, laneActive, queueWait, sumTokensMap, searchCount,
   filterFactories, mergedArchiveFromSearch, qualifyAll,
-  histSpans, phaseAggregate, laneDwell, tokensFor, mergesPerDay, mergeDayStats, medianMs,
-  stuckCards, errorCards, deliveredToday, flowAverages, workflowRuns, runsInWindow, type WorkflowRun,
+  histSpans, phaseAggregate, laneDwell, tokensFor, rowTotalTokens, reworkLoopsOf,
+  mergesPerDay, mergeDayStats, medianMs,
+  stuckCards, errorCards, deliveredToday, flowAverages, workflowRuns, runsInWindow,
+  teammateLegTimings, type WorkflowRun, type LegGroupAg,
   type StatCard, type TokenRow, type TokenTotals, type ArchiveRow, type MergedArchive,
 } from './boardStats';
 
@@ -89,7 +91,8 @@ function cardLastAt(c: Card): string | null {
   return (h.length ? h[h.length - 1].at : undefined) ?? c.prCreated ?? c.devStartedAt ?? null;
 }
 function cardTokens(c: Card): number {
-  return tokensFor(c, tokensStream()).reduce((n, t) => n + (t.total ?? 0), 0);
+  const agg = tokenTotals([{ tokens: tokensFor(c, tokensStream()) } as StatCard]);
+  return agg.read + agg.write + agg.unsplit;
 }
 /** Raw per-card token stream for the active factory (pr-<N>/issue-<N> → rows). */
 const tokensStreams: Record<string, Record<string, TokenRow[]> | null> = {};
@@ -742,6 +745,135 @@ async function fetchRuns(sha: string): Promise<WorkflowRun[] | null> {
   }
 }
 
+const teammateRunsCache = new Map<string, { runs: WorkflowRun[]; at: number; failed: boolean }>();
+
+async function fetchTeammateRuns(): Promise<WorkflowRun[] | null> {
+  const repo = st?.repo ?? '';
+  if (!repo) return null;
+  const hit = teammateRunsCache.get(repo);
+  if (hit && Date.now() - hit.at < RUNS_TTL_MS) return hit.failed ? null : hit.runs;
+  try {
+    const res = await fetch('https://api.github.com/repos/' + repo + '/actions/workflows/ai-teammate.yml/runs?per_page=100', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const runs = workflowRuns(await res.json());
+    teammateRunsCache.set(repo, { runs, at: Date.now(), failed: false });
+    return runs;
+  } catch {
+    teammateRunsCache.set(repo, { runs: [], at: Date.now(), failed: true });
+    return null;
+  }
+}
+
+function renderLegTimings(box: HTMLElement, groups: LegGroupAg[], fallbackTokens: TokenRow[]) {
+  box.innerHTML = '';
+  if (!groups.length) {
+    if (!fallbackTokens.length) {
+      const p = document.createElement('p');
+      p.className = 'phaseModal__empty';
+      p.textContent = 'No agent leg runs recorded for this card yet.';
+      box.appendChild(p);
+      return;
+    }
+    const counts: Record<string, TokenRow[]> = {};
+    fallbackTokens.forEach((t) => {
+      const k = t.leg || 'leg';
+      (counts[k] = counts[k] ?? []).push(t);
+    });
+    Object.entries(counts).forEach(([leg, rows]) => {
+      const row = document.createElement('div');
+      row.className = 'tkFlow';
+      const rowTop = document.createElement('div');
+      rowTop.className = 'tkFlow__row';
+      const label = document.createElement('span');
+      label.className = 'tkFlow__label';
+      label.textContent = leg;
+      const visits = document.createElement('span');
+      visits.className = 'tkFlow__visits';
+      visits.textContent = '×' + rows.length;
+      rowTop.appendChild(label);
+      rowTop.appendChild(visits);
+      const itemsWrap = document.createElement('div');
+      itemsWrap.className = 'tkLegItems';
+      rows.forEach((r, idx) => {
+        const chip = document.createElement('span');
+        chip.className = 'tkLegChip';
+        const idxEl = document.createElement('span');
+        idxEl.className = 'tkLegChip__idx';
+        idxEl.textContent = leg + ' #' + (idx + 1);
+        const whenEl = document.createElement('span');
+        whenEl.className = 'tkLegChip__when';
+        whenEl.textContent = r.at ? r.at.slice(5, 16).replace('T', ' ') : '—';
+        chip.appendChild(idxEl);
+        chip.appendChild(whenEl);
+        itemsWrap.appendChild(chip);
+      });
+      row.appendChild(rowTop);
+      row.appendChild(itemsWrap);
+      box.appendChild(row);
+    });
+    return;
+  }
+  const maxTotal = Math.max(1, ...groups.map((g) => g.totalMs));
+  groups.forEach((g) => {
+    const row = document.createElement('div');
+    row.className = 'tkFlow';
+    const rowTop = document.createElement('div');
+    rowTop.className = 'tkFlow__row';
+    const label = document.createElement('span');
+    label.className = 'tkFlow__label';
+    label.textContent = g.leg;
+    const visits = document.createElement('span');
+    visits.className = 'tkFlow__visits';
+    visits.textContent = g.runs.length > 1 ? '×' + g.runs.length : '×1';
+    const avg = document.createElement('span');
+    avg.className = 'tkFlow__avg';
+    avg.title = 'average duration per ' + g.leg + ' leg';
+    avg.textContent = 'avg ' + humanize(g.avgMs);
+    const total = document.createElement('span');
+    total.className = 'tkFlow__total';
+    total.title = 'sum of all ' + g.leg + ' legs';
+    total.textContent = 'Σ ' + humanize(g.totalMs);
+    rowTop.appendChild(label);
+    rowTop.appendChild(visits);
+    rowTop.appendChild(avg);
+    rowTop.appendChild(total);
+    const bar = document.createElement('div');
+    bar.className = 'tkFlow__bar';
+    const fill = document.createElement('span');
+    fill.className = 'hue--' + g.leg;
+    fill.style.width = Math.max(4, Math.round((g.totalMs / maxTotal) * 100)) + '%';
+    bar.appendChild(fill);
+    const itemsWrap = document.createElement('div');
+    itemsWrap.className = 'tkLegItems';
+    g.runs.forEach((r) => {
+      const a = document.createElement('a');
+      a.className = 'tkLegChip';
+      a.href = r.url;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      const hh = new Date(r.startedMs).toISOString().slice(11, 16);
+      a.title = g.leg + ' #' + r.index + ' (' + r.anchor + ') · ' + humanize(r.durMs) + (r.running ? ' (running)' : '') + ' · started ' + hh + ' UTC — open GitHub Actions run';
+      const idxEl = document.createElement('span');
+      idxEl.className = 'tkLegChip__idx';
+      idxEl.textContent = g.leg + ' #' + r.index;
+      const durEl = document.createElement('span');
+      durEl.className = 'tkLegChip__dur';
+      durEl.textContent = humanize(r.durMs) + (r.running ? '…' : '');
+      const whenEl = document.createElement('span');
+      whenEl.className = 'tkLegChip__when';
+      whenEl.textContent = hh;
+      a.appendChild(idxEl);
+      a.appendChild(durEl);
+      a.appendChild(whenEl);
+      itemsWrap.appendChild(a);
+    });
+    row.appendChild(rowTop);
+    row.appendChild(bar);
+    row.appendChild(itemsWrap);
+    box.appendChild(row);
+  });
+}
+
 function runLink(r: WorkflowRun): HTMLElement {
   const a = document.createElement('a');
   a.className = 'tkRuns__link';
@@ -945,6 +1077,17 @@ function openTicket(c: Card, laneId: string) {
   const tokensBox = document.getElementById('ticket-tokens') as HTMLElement;
   tokensBox.innerHTML = '';
   const tokens = tokensFor(c, tokensStream());
+  const legsBox = document.getElementById('ticket-legs') as HTMLElement | null;
+  if (legsBox) {
+    renderLegTimings(legsBox, [], tokens);
+    fetchTeammateRuns().then((tmRuns) => {
+      if (modal.hidden) return;
+      if (tmRuns) {
+        const { groups } = teammateLegTimings(tmRuns, c, Date.now());
+        renderLegTimings(legsBox, groups, tokens);
+      }
+    });
+  }
   if (!tokens.length) {
     const p = document.createElement('p');
     p.className = 'phaseModal__empty';
@@ -961,11 +1104,12 @@ function openTicket(c: Card, laneId: string) {
       const tr = document.createElement('tr');
       const splitless = t.prompt == null && t.completion == null;
       const read = (t.prompt ?? 0) + (t.cacheRead ?? 0);
+      const rowTotal = rowTotalTokens(t);
       const cells = [
         t.leg, t.model ?? '—',
         splitless ? '—' : fmtTokens(read),
         splitless ? '—' : fmtTokens(t.completion ?? 0),
-        fmtTokens(t.total ?? 0), t.cacheRead ? fmtTokens(t.cacheRead) : '—',
+        fmtTokens(rowTotal), t.cacheRead ? fmtTokens(t.cacheRead) : '—',
       ];
       cells.forEach((v) => {
         const td = document.createElement('td');
@@ -977,18 +1121,14 @@ function openTicket(c: Card, laneId: string) {
     table.appendChild(tbody);
     tokensBox.appendChild(table);
     const agg = tokenTotals([{ tokens } as StatCard]);
+    const totalSum = agg.read + agg.write + agg.unsplit;
     const total = document.createElement('p');
     total.className = 'phaseModal__empty';
-    total.textContent = 'Total: ' + fmtTokens(cardTokens(c)) + ' tokens across ' + tokens.length + ' legs · R ' + fmtTokens(agg.read) + ' / W ' + fmtTokens(agg.write) + (agg.unsplit ? ' / +' + fmtTokens(agg.unsplit) + ' unsplit' : '') + ' · model ' + (tokens[tokens.length - 1]?.model ?? '—');
+    total.textContent = 'Total: ' + fmtTokens(totalSum) + ' tokens across ' + tokens.length + ' legs · R ' + fmtTokens(agg.read) + ' / W ' + fmtTokens(agg.write) + (agg.unsplit ? ' / +' + fmtTokens(agg.unsplit) + ' unsplit' : '') + ' · model ' + (tokens[tokens.length - 1]?.model ?? '—');
     tokensBox.appendChild(total);
   }
 
-  let rework = 0;
-  const seenStates: string[] = [];
-  (c.history ?? []).forEach((e) => {
-    if (seenStates.includes(e.state)) rework += 1;
-    else seenStates.push(e.state);
-  });
+  const rework = reworkLoopsOf(c, tokens);
   const stats = document.getElementById('ticket-stats') as HTMLElement;
   stats.innerHTML = '';
   const totalMs = spans.length ? spans[spans.length - 1].endMs - spans[0].startMs : null;

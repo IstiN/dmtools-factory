@@ -312,9 +312,41 @@ export function tokensFor(
     if (primary && linked) {
       return [...linked, ...primary].sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? '')));
     }
-    if (primary || linked) return primary ?? linked ?? [];
+    if (primary && primary.length) return primary;
+    if (linked && linked.length) return linked;
   }
   return card.tokens ?? [];
+}
+
+/** Total token spend of one token row: read (prompt + cacheRead) + write (completion), or unsplit total. */
+export function rowTotalTokens(t: TokenRow): number {
+  const prompt = typeof t.prompt === 'number' ? t.prompt : null;
+  const completion = typeof t.completion === 'number' ? t.completion : null;
+  const cacheRaw = t.cacheRead == null ? (t as { cache_read?: unknown }).cache_read : t.cacheRead;
+  const cacheRead = typeof cacheRaw === 'number' ? cacheRaw : typeof cacheRaw === 'string' && cacheRaw !== '' && !Number.isNaN(+cacheRaw) ? +cacheRaw : 0;
+  if (prompt == null && completion == null) return typeof t.total === 'number' ? t.total : 0;
+  return (prompt ?? 0) + cacheRead + (completion ?? 0);
+}
+
+/** Count of rework loops for a card: max of leg-based rework count, review-round-(N-1) labels, or re-visited review phases. */
+export function reworkLoopsOf(
+  card: { labels?: string[]; history?: HistoryEntry[] },
+  tokens: TokenRow[],
+): number {
+  const reworkLegs = tokens.filter((t) => t.leg === 'rework').length;
+  const reviewLegs = tokens.filter((t) => t.leg === 'review').length;
+  let maxRound = 0;
+  for (const l of card.labels ?? []) {
+    const m = /^review-round-(\d+)$/i.exec(l);
+    if (m) maxRound = Math.max(maxRound, parseInt(m[1], 10));
+  }
+  const reviewVisits = (card.history ?? []).filter((e) => e.state === 'review').length;
+  return Math.max(
+    reworkLegs,
+    Math.max(0, reviewLegs - 1),
+    Math.max(0, maxRound - 1),
+    Math.max(0, reviewVisits - 1),
+  );
 }
 
 /** Merges per UTC day over the last `days` days, zero-filled, oldest first ('MM-DD'). */
@@ -408,14 +440,29 @@ export function flowAverages(cards: StatCard[], nowMs: number): PhaseAg[] {
 }
 
 /** GitHub Actions runs for one head sha — trimmed to what the runs links need. */
-export type WorkflowRun = { id: number; name: string; startedMs: number; endMs: number | null; url: string };
+export type WorkflowRun = {
+  id: number;
+  name: string;
+  displayTitle: string;
+  startedMs: number;
+  endMs: number | null;
+  url: string;
+};
 
 export function workflowRuns(json: unknown): WorkflowRun[] {
   const runs = (json as { workflow_runs?: unknown[] } | null)?.workflow_runs;
   if (!Array.isArray(runs)) return [];
   const out: WorkflowRun[] = [];
   for (const raw of runs) {
-    const r = raw as { id?: unknown; name?: unknown; run_started_at?: unknown; updated_at?: unknown; conclusion?: unknown; html_url?: unknown };
+    const r = raw as {
+      id?: unknown;
+      name?: unknown;
+      display_title?: unknown;
+      run_started_at?: unknown;
+      updated_at?: unknown;
+      conclusion?: unknown;
+      html_url?: unknown;
+    };
     if (typeof r.id !== 'number' || typeof r.run_started_at !== 'string') continue;
     const startedMs = Date.parse(r.run_started_at);
     if (!Number.isFinite(startedMs)) continue;
@@ -425,12 +472,94 @@ export function workflowRuns(json: unknown): WorkflowRun[] {
       id: r.id,
       // run names come from upstream workflows — strip emoji per the no-glyph rule
       name: typeof r.name === 'string' ? r.name.replace(/[^\x20-\x7E]/g, '').trim() : 'run',
+      displayTitle: typeof r.display_title === 'string' ? r.display_title : '',
       startedMs,
       endMs: Number.isFinite(endMs) ? endMs : null,
       url: typeof r.html_url === 'string' ? r.html_url : 'https://github.com/',
     });
   }
   return out;
+}
+
+export type LegTiming = {
+  leg: 'dev' | 'review' | 'rework';
+  index: number;
+  id: number;
+  startedMs: number;
+  endMs: number | null;
+  durMs: number;
+  running: boolean;
+  url: string;
+  anchor: string;
+};
+
+export type LegGroupAg = {
+  leg: 'dev' | 'review' | 'rework';
+  runs: LegTiming[];
+  totalMs: number;
+  avgMs: number;
+};
+
+/** Extract dev / review / rework leg timings for one card (PR + linked issue) from AI Teammate workflow runs. */
+export function teammateLegTimings(
+  runs: WorkflowRun[],
+  card: { pr?: number; issue?: number; branch?: string; title?: string },
+  nowMs: number,
+): { items: LegTiming[]; groups: LegGroupAg[] } {
+  const anchors = new Set<string>();
+  if (card.pr != null) anchors.add('pr-' + card.pr);
+  if (card.issue != null) anchors.add('gh-' + card.issue);
+  const ik = linkedIssueKey(card);
+  if (ik && ik.startsWith('issue-')) anchors.add('gh-' + ik.slice('issue-'.length));
+  if (!anchors.size) return { items: [], groups: [] };
+
+  const matched: { leg: 'dev' | 'review' | 'rework'; run: WorkflowRun; anchor: string }[] = [];
+  for (const r of runs) {
+    const title = r.displayTitle || r.name || '';
+    const legMatch = /\b(dev|review|rework)\b/i.exec(title);
+    if (!legMatch) continue;
+    const leg = legMatch[1].toLowerCase() as 'dev' | 'review' | 'rework';
+    let hitAnchor: string | null = null;
+    for (const a of anchors) {
+      const re = new RegExp('(?:^|[^a-z0-9])' + a.replace('-', '[-#]') + '(?:$|[^0-9])', 'i');
+      if (re.test(title)) {
+        hitAnchor = a;
+        break;
+      }
+    }
+    if (!hitAnchor) continue;
+    matched.push({ leg, run: r, anchor: hitAnchor });
+  }
+  matched.sort((a, b) => a.run.startedMs - b.run.startedMs);
+
+  const counts: Record<'dev' | 'review' | 'rework', number> = { dev: 0, review: 0, rework: 0 };
+  const items: LegTiming[] = matched.map(({ leg, run, anchor }) => {
+    counts[leg] += 1;
+    const running = run.endMs == null;
+    const end = run.endMs ?? nowMs;
+    const durMs = Math.max(0, end - run.startedMs);
+    return {
+      leg,
+      index: counts[leg],
+      id: run.id,
+      startedMs: run.startedMs,
+      endMs: run.endMs,
+      durMs,
+      running,
+      url: run.url,
+      anchor,
+    };
+  });
+
+  const order: ('dev' | 'review' | 'rework')[] = ['dev', 'review', 'rework'];
+  const groups: LegGroupAg[] = [];
+  for (const leg of order) {
+    const legRuns = items.filter((it) => it.leg === leg);
+    if (!legRuns.length) continue;
+    const totalMs = legRuns.reduce((s, r) => s + r.durMs, 0);
+    groups.push({ leg, runs: legRuns, totalMs, avgMs: totalMs / legRuns.length });
+  }
+  return { items, groups };
 }
 
 /** Runs overlapping the [startMs, endMs) window — a running run counts while it covers the span. */

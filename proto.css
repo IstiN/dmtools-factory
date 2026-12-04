@@ -325,3 +325,15 @@ html, body { margin: 0; background: var(--canvas); color: var(--text); }
 .tkRuns__link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tkRuns__link:hover { border-color: rgba(0,246,255,0.6); background: rgba(0,246,255,0.06); }
 .tkRuns__more { font-family: var(--mono); font-size: 10px; color: var(--faint); }
+
+/* Per-leg individual timings (dev / review / rework) */
+.tkLegItems { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.tkLegChip { display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: 10.5px; color: var(--text); text-decoration: none; background: rgba(255,255,255,0.03); border: 1px solid var(--hairline-strong); border-radius: 6px; padding: 2px 8px; }
+.tkLegChip:hover { border-color: var(--sea); background: rgba(0,246,255,0.07); }
+.tkLegChip__idx { color: var(--sea); }
+.tkLegChip__dur { color: #fff; font-weight: 500; }
+.tkLegChip__when { color: var(--faint); font-size: 9.5px; }
+.tkFlow__bar span.hue--dev { background: linear-gradient(90deg, rgba(0,214,255,0.85), rgba(0,120,212,0.85)); }
+.tkFlow__bar span.hue--review { background: linear-gradient(90deg, rgba(52,211,153,0.85), rgba(16,140,100,0.85)); }
+.tkFlow__bar span.hue--rework { background: linear-gradient(90deg, rgba(255,180,84,0.9), rgba(210,110,30,0.9)); }
+
