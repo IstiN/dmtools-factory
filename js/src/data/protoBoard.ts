@@ -16,7 +16,7 @@ export const factories = [
     name: 'flutter_agent_harness',
     accent: '#22d3ee',
     stateUrl: 'https://raw.githubusercontent.com/IstiN/flutter_agent_harness/factory-data/data/fa-state.json',
-    tokensAsset: 'fa-tokens.json',
+    tokensAsset: 'agents-tokens.json',
     machineAuthors: ['ai-teammate', 'vabhzw17eg2qu4m9-bit'],
   },
   {
@@ -24,7 +24,7 @@ export const factories = [
     name: 'dmtools-dart',
     accent: '#34d399',
     stateUrl: 'https://raw.githubusercontent.com/epam/dmtools-dart/factory-data/data/dart-state.json',
-    tokensAsset: 'dart-tokens.json',
+    tokensAsset: 'agents-tokens.json',
     machineAuthors: ['ai-teammate', 'vabhzw17eg2qu4m9-bit'],
   },
   {

@@ -18,6 +18,7 @@ export type StatCard = {
   issue?: number;
   checks?: { verdict?: string; conclusion?: string } | null;
   title?: string;
+  branch?: string;
   devStartedAt?: string;
   approvedAt?: string;
   prCreated?: string;
@@ -291,13 +292,28 @@ export function tokensKey(card: { pr?: number; issue?: number }): string | null 
   return null;
 }
 
+export function linkedIssueKey(card: { pr?: number; issue?: number; branch?: string; title?: string }): string | null {
+  if (card.pr == null) return null;
+  const text = `${card.branch ?? ''}\n${card.title ?? ''}`;
+  const m = /(?:^|[^a-z0-9])gh-0*(\d+)/i.exec(text);
+  return m ? 'issue-' + parseInt(m[1], 10) : null;
+}
+
 /** Card tokens from the factory tokens stream; falls back to tokens embedded in the snapshot. */
 export function tokensFor(
-  card: { pr?: number; issue?: number; tokens?: TokenRow[] },
+  card: { pr?: number; issue?: number; branch?: string; title?: string; tokens?: TokenRow[] },
   stream?: Record<string, TokenRow[]> | null,
 ): TokenRow[] {
-  const k = tokensKey(card);
-  if (stream && k && stream[k]) return stream[k];
+  if (stream) {
+    const k = tokensKey(card);
+    const ik = linkedIssueKey(card);
+    const primary = k && Array.isArray(stream[k]) ? stream[k] : null;
+    const linked = ik && ik !== k && Array.isArray(stream[ik]) ? stream[ik] : null;
+    if (primary && linked) {
+      return [...linked, ...primary].sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? '')));
+    }
+    if (primary || linked) return primary ?? linked ?? [];
+  }
   return card.tokens ?? [];
 }
 
