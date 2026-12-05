@@ -143,9 +143,11 @@ suite('protoBoard — tokensAsset and issue-anchored PR tokens', function () {
     assert.contains(PROTO_SRC, 'c.checks?.updatedAt');
   });
 
-  test('cross-repository analytics modal computes token breakdown and median/avg/p90 PR lead times', function () {
+  test('cross-repository analytics modal computes token breakdown and median/avg/p90 PR lead times with time-window filter', function () {
     assert.contains(PROTO_SRC, 'function computeRepoOverview(');
     assert.contains(PROTO_SRC, 'async function openAnalytics()');
     assert.contains(PROTO_SRC, 'analytics-btn');
+    assert.contains(PROTO_SRC, 'an-time-filter');
+    assert.contains(PROTO_SRC, 'function anWindowLabel(');
   });
 });

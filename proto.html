@@ -170,14 +170,24 @@
           <span>Back to board</span>
         </button>
         <p class="phaseModal__eyebrow" id="an-eyebrow">CROSS-REPOSITORY ANALYTICS · ALL FACTORIES</p>
-        <h2 class="phaseModal__title">Repository Analytics · Tokens &amp; PR Timings</h2>
+        <div class="anHeadRow">
+          <h2 class="phaseModal__title">Repository Analytics · Tokens &amp; PR Timings</h2>
+          <div class="anTimeFilter" id="an-time-filter" role="group" aria-label="Time window">
+            <button type="button" class="anTimeBtn" data-days="1">24h</button>
+            <button type="button" class="anTimeBtn" data-days="7">7d</button>
+            <button type="button" class="anTimeBtn" data-days="14">14d</button>
+            <button type="button" class="anTimeBtn is-active" data-days="30">30d</button>
+            <button type="button" class="anTimeBtn" data-days="90">90d</button>
+            <button type="button" class="anTimeBtn" data-days="all">All</button>
+          </div>
+        </div>
         <p class="phaseModal__summary" id="an-summary">Aggregating token streams, median &amp; actual PR lead times across repositories…</p>
         <div class="laneAvg" id="an-global"></div>
-        <p class="phaseModal__sectionLabel">Token spend &amp; leg breakdown · by repository</p>
+        <p class="phaseModal__sectionLabel" id="an-tokens-label">Token spend &amp; leg breakdown · by repository</p>
         <div class="anCompare" id="an-tokens-chart"></div>
-        <p class="phaseModal__sectionLabel">PR lead time (median · average · P90 · range) · 30d actuals</p>
+        <p class="phaseModal__sectionLabel" id="an-lead-label">PR lead time (median · average · P90 · range)</p>
         <div class="anCompare" id="an-lead-chart"></div>
-        <p class="phaseModal__sectionLabel">Repository cards · throughput, 30d sparkline &amp; per-leg tokens</p>
+        <p class="phaseModal__sectionLabel" id="an-repos-label">Repository cards · throughput, sparkline &amp; per-leg tokens</p>
         <div class="anRepoGrid" id="an-repos"></div>
       </div>
       </div>

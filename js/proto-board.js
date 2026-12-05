@@ -106,7 +106,7 @@ function filterFactories(list, q) {
   if (!query) return [...list];
   return list.filter((f) => f.id.toLowerCase().includes(query) || f.name.toLowerCase().includes(query));
 }
-function mergedArchiveFromSearch(json) {
+function mergedArchiveFromSearch(json, maxItems = 50) {
   if (!json || typeof json !== "object") return null;
   const box = json;
   if (!Array.isArray(box.items)) return null;
@@ -115,7 +115,7 @@ function mergedArchiveFromSearch(json) {
     if (!raw || typeof raw !== "object") continue;
     const it = raw;
     if (typeof it.number !== "number") continue;
-    if (items.length >= 50) break;
+    if (items.length >= maxItems) break;
     const at = typeof it.closed_at === "string" ? it.closed_at : null;
     const created = typeof it.created_at === "string" ? it.created_at : null;
     const leadMs = at && created ? Date.parse(at) - Date.parse(created) : null;
@@ -468,8 +468,24 @@ function percentileMs(values, p) {
   const idx = Math.min(s.length - 1, Math.max(0, Math.ceil(p / 100 * s.length) - 1));
   return s[idx];
 }
-function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs) {
-  const tokens = sumTokensMap(tokensMap);
+function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs, windowDays = 30) {
+  const cutoffMs = windowDays != null && windowDays > 0 ? nowMs - windowDays * 864e5 : null;
+  const inWin = (iso) => {
+    if (cutoffMs == null) return true;
+    if (!iso) return false;
+    const t = Date.parse(iso);
+    return Number.isFinite(t) && t >= cutoffMs;
+  };
+  let filteredMap = null;
+  if (tokensMap && typeof tokensMap === "object") {
+    filteredMap = {};
+    for (const [k, rows] of Object.entries(tokensMap)) {
+      if (!Array.isArray(rows)) continue;
+      const kept = cutoffMs == null ? rows : rows.filter((r) => inWin(r.at));
+      if (kept.length) filteredMap[k] = kept;
+    }
+  }
+  const tokens = sumTokensMap(filteredMap);
   const totalTokens = tokens ? tokens.read + tokens.write + tokens.unsplit : 0;
   const legBuckets = {
     dev: { leg: "dev", legs: 0, read: 0, write: 0, total: 0 },
@@ -478,8 +494,8 @@ function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs
     other: { leg: "other", legs: 0, read: 0, write: 0, total: 0 }
   };
   const perKeyTotals = [];
-  if (tokensMap && typeof tokensMap === "object") {
-    for (const [, rows] of Object.entries(tokensMap)) {
+  if (filteredMap) {
+    for (const [, rows] of Object.entries(filteredMap)) {
       if (!Array.isArray(rows) || !rows.length) continue;
       let keySum = 0;
       for (const r of rows) {
@@ -500,13 +516,15 @@ function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs
   const mergedRows = [];
   for (const it of archiveItems ?? []) {
     if (seenPr.has(it.num)) continue;
+    if (!inWin(it.at)) continue;
     seenPr.add(it.num);
     mergedRows.push({ at: it.at, leadMs: it.leadMs ?? null });
   }
   for (const c of snapshotMergedCards) {
     if (c.pr != null && seenPr.has(c.pr)) continue;
-    if (c.pr != null) seenPr.add(c.pr);
     const mergedAt = c.mergedAt ?? null;
+    if (!inWin(mergedAt)) continue;
+    if (c.pr != null) seenPr.add(c.pr);
     let leadMs = null;
     if (mergedAt && c.prCreated) {
       const d = Date.parse(mergedAt) - Date.parse(c.prCreated);
@@ -518,8 +536,19 @@ function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs
     mergedRows.push({ at: mergedAt, leadMs });
   }
   const leads = mergedRows.map((r) => r.leadMs).filter((v) => typeof v === "number" && Number.isFinite(v) && v > 0);
-  const dayStats = mergeDayStats(mergedRows, 30, nowMs);
-  const dailyMerges = mergesPerDay(mergedRows, 30, nowMs);
+  let effectiveDays = windowDays ?? 30;
+  if (windowDays == null) {
+    const validTs = mergedRows.map((r) => r.at ? Date.parse(r.at) : NaN).filter((t) => Number.isFinite(t));
+    if (validTs.length) {
+      const minTs = Math.min(...validTs);
+      effectiveDays = Math.min(90, Math.max(7, Math.ceil((nowMs - minTs) / 864e5) || 1));
+    } else {
+      effectiveDays = 30;
+    }
+  }
+  const sparkDays = Math.min(90, Math.max(1, effectiveDays));
+  const dayStats = mergeDayStats(mergedRows, sparkDays, nowMs);
+  const dailyMerges = mergesPerDay(mergedRows, sparkDays, nowMs);
   return {
     tokens,
     totalTokens,
@@ -527,8 +556,8 @@ function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs
     prItemsCount: perKeyTotals.length,
     medianTokensPerPr: perKeyTotals.length ? medianMs(perKeyTotals) : null,
     avgTokensPerPr: perKeyTotals.length ? totalTokens / perKeyTotals.length : null,
-    merged30d: dayStats.total,
-    perDay30d: dayStats.perDay,
+    merged30d: mergedRows.length,
+    perDay30d: mergedRows.length / Math.max(1, effectiveDays),
     medianLeadMs: leads.length ? medianMs(leads) : null,
     avgLeadMs: leads.length ? leads.reduce((a, b) => a + b, 0) / leads.length : null,
     p90LeadMs: leads.length ? percentileMs(leads, 90) : null,
@@ -1754,7 +1783,14 @@ function openBottlenecks() {
 }
 var anBtn = document.getElementById("analytics-btn");
 var anSeq = 0;
-async function fetchFactoryBundle(idx, nowMs) {
+var anWindowDays = 30;
+var analyticsArchiveCache = {};
+function anWindowLabel(days) {
+  if (days == null) return "all-time";
+  if (days === 1) return "24h";
+  return days + "d";
+}
+async function fetchFactoryBundle(idx, nowMs, windowDays = anWindowDays) {
   const f = factories[idx];
   const snap = await loadFactory(idx).catch(() => null);
   const repo = snap?.repo ?? "";
@@ -1766,18 +1802,19 @@ async function fetchFactoryBundle(idx, nowMs) {
       return m;
     }).catch(() => null);
   }
-  let arch = archiveCache[f.id] ?? null;
+  const cacheKey = f.id + ":" + (windowDays != null && windowDays <= 30 ? "30" : "all");
+  let arch = analyticsArchiveCache[cacheKey] ?? null;
   if ((!arch || Date.now() - arch.at >= ARCHIVE_TTL_MS) && repo) {
-    const sinceDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1e3).toISOString().slice(0, 10);
+    const sinceClause = windowDays != null && windowDays <= 30 ? ` merged:>${new Date(Date.now() - 30 * 24 * 60 * 60 * 1e3).toISOString().slice(0, 10)}` : "";
     const q = "https://api.github.com/search/issues?q=" + encodeURIComponent(
-      `repo:${repo} is:pr is:merged ${qualifyAll("author", f.machineAuthors)} merged:>${sinceDate}`
+      `repo:${repo} is:pr is:merged ${qualifyAll("author", f.machineAuthors)}${sinceClause}`
     ) + "&per_page=100";
-    const parsed = await fetchJson(q).then(mergedArchiveFromSearch).catch(() => null);
+    const parsed = await fetchJson(q).then((j) => mergedArchiveFromSearch(j, 100)).catch(() => null);
     arch = parsed ? { total: parsed.total, items: parsed.items, at: Date.now() } : { total: null, items: null, at: Date.now() };
-    archiveCache[f.id] = arch;
+    analyticsArchiveCache[cacheKey] = arch;
   }
   const mergedCards = snap?.lanes?.merged_recent ?? [];
-  const overview = computeRepoOverview(tMap, arch?.items ?? null, mergedCards, nowMs);
+  const overview = computeRepoOverview(tMap, arch?.items ?? null, mergedCards, nowMs, windowDays);
   return { factory: f, snap, tokensMap: tMap, archive: arch, overview };
 }
 function anChip(k, v, tip) {
@@ -1829,26 +1866,33 @@ async function openAnalytics() {
   const tokChart = document.getElementById("an-tokens-chart");
   const leadChart = document.getElementById("an-lead-chart");
   const reposBox = document.getElementById("an-repos");
-  summaryEl.textContent = "Loading token streams and 30d merged PR history across " + factories.length + " repositories\u2026";
+  const tokLabel = document.getElementById("an-tokens-label");
+  const leadLabel = document.getElementById("an-lead-label");
+  const reposLabel = document.getElementById("an-repos-label");
+  const winLabel = anWindowLabel(anWindowDays);
+  if (tokLabel) tokLabel.textContent = "Token spend & leg breakdown \xB7 by repository (" + winLabel + ")";
+  if (leadLabel) leadLabel.textContent = "PR lead time (median \xB7 average \xB7 P90 \xB7 range) \xB7 " + winLabel;
+  if (reposLabel) reposLabel.textContent = "Repository cards \xB7 throughput, sparkline & per-leg tokens (" + winLabel + ")";
+  summaryEl.textContent = "Loading token streams and " + winLabel + " merged PR history across " + factories.length + " repositories\u2026";
   globalBox.innerHTML = "";
   tokChart.innerHTML = "";
   leadChart.innerHTML = "";
   reposBox.innerHTML = "";
   const nowMs = Date.now();
-  const bundles = await Promise.all(factories.map((_, idx) => fetchFactoryBundle(idx, nowMs)));
+  const bundles = await Promise.all(factories.map((_, idx) => fetchFactoryBundle(idx, nowMs, anWindowDays)));
   if (seq !== anSeq || modal.hidden || anView.hidden) return;
   const grandTotalTokens = bundles.reduce((s, b) => s + b.overview.totalTokens, 0);
   const grandRead = bundles.reduce((s, b) => s + (b.overview.tokens?.read ?? 0), 0);
   const grandWrite = bundles.reduce((s, b) => s + (b.overview.tokens?.write ?? 0), 0);
   const grandLegs = bundles.reduce((s, b) => s + (b.overview.tokens?.legs ?? 0), 0);
-  const grandMerged30d = bundles.reduce((s, b) => s + b.overview.merged30d, 0);
+  const grandMerged = bundles.reduce((s, b) => s + b.overview.merged30d, 0);
   const allMedians = bundles.map((b) => b.overview.medianLeadMs).filter((v) => v != null && v > 0);
   const overallMedLead = allMedians.length ? medianMs(allMedians) : null;
-  summaryEl.textContent = factories.length + " repositories \xB7 " + fmtTokens(grandTotalTokens) + " total tokens across " + grandLegs + " agent legs \xB7 " + grandMerged30d + " PRs merged in the last 30d";
-  globalBox.appendChild(anChip("total tokens (all repos)", fmtTokens(grandTotalTokens), "Read + Write across all published agents-tokens.json streams"));
+  summaryEl.textContent = factories.length + " repositories \xB7 " + fmtTokens(grandTotalTokens) + " total tokens across " + grandLegs + " agent legs \xB7 " + grandMerged + " PRs merged (" + winLabel + ")";
+  globalBox.appendChild(anChip("total tokens (" + winLabel + ")", fmtTokens(grandTotalTokens), "Read + Write across published agents-tokens.json streams in window"));
   globalBox.appendChild(anChip("read / write", "R " + fmtTokens(grandRead) + " \xB7 W " + fmtTokens(grandWrite), "Read = prompt + cacheRead, Write = completion"));
-  globalBox.appendChild(anChip("agent legs", String(grandLegs), "Total dev / review / rework leg executions recorded"));
-  globalBox.appendChild(anChip("merged (30d)", grandMerged30d + " PRs", "Merged machine PRs in the last 30 days across all repositories"));
+  globalBox.appendChild(anChip("agent legs (" + winLabel + ")", String(grandLegs), "Total dev / review / rework leg executions recorded in window"));
+  globalBox.appendChild(anChip("merged (" + winLabel + ")", grandMerged + " PRs", "Merged machine PRs in window across all repositories"));
   globalBox.appendChild(anChip("median PR lead", overallMedLead != null ? humanize(overallMedLead) : "\u2014", "Median actual PR lead time (created \u2192 merged)"));
   const maxRepoTok = Math.max(1, ...bundles.map((b) => b.overview.totalTokens));
   bundles.forEach((b) => {
@@ -1927,7 +1971,7 @@ async function openAnalytics() {
     name.appendChild(nameTxt);
     const meta = document.createElement("span");
     meta.className = "anBarRow__meta";
-    meta.textContent = ov.merged30d ? ov.merged30d + " PRs (30d) \xB7 " + ov.perDay30d.toFixed(1) + "/day" + (ov.minLeadMs != null && ov.maxLeadMs != null ? " \xB7 range " + humanize(ov.minLeadMs) + " \u2192 " + humanize(ov.maxLeadMs) : "") : "No merged PRs with timestamps in 30d window";
+    meta.textContent = ov.merged30d ? ov.merged30d + " PRs (" + winLabel + ") \xB7 " + ov.perDay30d.toFixed(1) + "/day" + (ov.minLeadMs != null && ov.maxLeadMs != null ? " \xB7 range " + humanize(ov.minLeadMs) + " \u2192 " + humanize(ov.maxLeadMs) : "") : "No merged PRs with timestamps in " + winLabel + " window";
     const right = document.createElement("span");
     right.className = "anBarRow__right";
     right.textContent = ov.medianLeadMs != null ? "med " + humanize(ov.medianLeadMs) : "\u2014";
@@ -1979,7 +2023,7 @@ async function openAnalytics() {
     title.textContent = b.factory.name;
     const sub = document.createElement("span");
     sub.className = "anCard__sub";
-    sub.textContent = ov.merged30d + " merged \xB7 30d";
+    sub.textContent = ov.merged30d + " merged \xB7 " + winLabel;
     head.appendChild(dot);
     head.appendChild(title);
     head.appendChild(sub);
@@ -2156,6 +2200,17 @@ if (anBtn) {
 }
 var anBack = document.getElementById("an-back");
 if (anBack) anBack.onclick = () => closeModal();
+var anTimeFilter = document.getElementById("an-time-filter");
+if (anTimeFilter) {
+  anTimeFilter.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".anTimeBtn");
+    if (!btn) return;
+    const raw = btn.dataset.days ?? "30";
+    anWindowDays = raw === "all" ? null : Math.max(1, parseInt(raw, 10) || 30);
+    anTimeFilter.querySelectorAll(".anTimeBtn").forEach((b) => b.classList.toggle("is-active", b === btn));
+    openAnalytics();
+  });
+}
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !modal.hidden) closeModal();
 });

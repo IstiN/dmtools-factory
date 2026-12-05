@@ -112,11 +112,11 @@ export type MergedArchive = { total: number | null; items: ArchiveRow[] };
  * Parse a GitHub search response (repo is:pr is:merged author:machine) into
  * archive rows for the merged lane: the snapshot holds only 24h of merges,
  * the archive restores the rest. Items keep the API's order (newest first);
- * rows without a number are skipped, list is capped at 50. Any payload that
- * is not a well-formed search response → null (callers render an honest
- * "unavailable", never a fake empty).
+ * rows without a number are skipped, list is capped at `maxItems` (default 50).
+ * Any payload that is not a well-formed search response → null (callers render
+ * an honest "unavailable", never a fake empty).
  */
-export function mergedArchiveFromSearch(json: unknown): MergedArchive | null {
+export function mergedArchiveFromSearch(json: unknown, maxItems = 50): MergedArchive | null {
   if (!json || typeof json !== 'object') return null;
   const box = json as { total_count?: unknown; items?: unknown };
   if (!Array.isArray(box.items)) return null;
@@ -125,7 +125,7 @@ export function mergedArchiveFromSearch(json: unknown): MergedArchive | null {
     if (!raw || typeof raw !== 'object') continue;
     const it = raw as { number?: unknown; title?: unknown; closed_at?: unknown; created_at?: unknown };
     if (typeof it.number !== 'number') continue;
-    if (items.length >= 50) break;
+    if (items.length >= maxItems) break;
     const at = typeof it.closed_at === 'string' ? it.closed_at : null;
     const created = typeof it.created_at === 'string' ? it.created_at : null;
     const leadMs = at && created ? Date.parse(at) - Date.parse(created) : null;
@@ -664,14 +664,33 @@ export function percentileMs(values: number[], p: number): number {
   return s[idx];
 }
 
-/** Compute comprehensive token & actual PR lead-time statistics for one repository. */
+/** Compute comprehensive token & actual PR lead-time statistics for one repository (optionally scoped to `windowDays`; `null` = all time). */
 export function computeRepoOverview(
   tokensMap: Record<string, TokenRow[]> | null,
   archiveItems: ArchiveRow[] | null,
   snapshotMergedCards: StatCard[],
   nowMs: number,
+  windowDays: number | null = 30,
 ): RepoOverviewStats {
-  const tokens = sumTokensMap(tokensMap);
+  const cutoffMs = windowDays != null && windowDays > 0 ? nowMs - windowDays * 86400000 : null;
+  const inWin = (iso: string | null | undefined): boolean => {
+    if (cutoffMs == null) return true;
+    if (!iso) return false;
+    const t = Date.parse(iso);
+    return Number.isFinite(t) && t >= cutoffMs;
+  };
+
+  let filteredMap: Record<string, TokenRow[]> | null = null;
+  if (tokensMap && typeof tokensMap === 'object') {
+    filteredMap = {};
+    for (const [k, rows] of Object.entries(tokensMap)) {
+      if (!Array.isArray(rows)) continue;
+      const kept = cutoffMs == null ? rows : rows.filter((r) => inWin(r.at));
+      if (kept.length) filteredMap[k] = kept;
+    }
+  }
+
+  const tokens = sumTokensMap(filteredMap);
   const totalTokens = tokens ? tokens.read + tokens.write + tokens.unsplit : 0;
 
   const legBuckets: Record<'dev' | 'review' | 'rework' | 'other', LegTokenBreak> = {
@@ -682,8 +701,8 @@ export function computeRepoOverview(
   };
   const perKeyTotals: number[] = [];
 
-  if (tokensMap && typeof tokensMap === 'object') {
-    for (const [, rows] of Object.entries(tokensMap)) {
+  if (filteredMap) {
+    for (const [, rows] of Object.entries(filteredMap)) {
       if (!Array.isArray(rows) || !rows.length) continue;
       let keySum = 0;
       for (const r of rows) {
@@ -704,18 +723,20 @@ export function computeRepoOverview(
     .map((k) => legBuckets[k])
     .filter((b) => b.legs > 0);
 
-  // Combine 30d archive items with 24h snapshot merged cards (deduped by PR number)
+  // Combine archive items with 24h snapshot merged cards (deduped by PR number)
   const seenPr = new Set<number>();
   const mergedRows: { at: string | null; leadMs: number | null }[] = [];
   for (const it of archiveItems ?? []) {
     if (seenPr.has(it.num)) continue;
+    if (!inWin(it.at)) continue;
     seenPr.add(it.num);
     mergedRows.push({ at: it.at, leadMs: it.leadMs ?? null });
   }
   for (const c of snapshotMergedCards) {
     if (c.pr != null && seenPr.has(c.pr)) continue;
-    if (c.pr != null) seenPr.add(c.pr);
     const mergedAt = c.mergedAt ?? null;
+    if (!inWin(mergedAt)) continue;
+    if (c.pr != null) seenPr.add(c.pr);
     let leadMs: number | null = null;
     if (mergedAt && c.prCreated) {
       const d = Date.parse(mergedAt) - Date.parse(c.prCreated);
@@ -731,8 +752,22 @@ export function computeRepoOverview(
     .map((r) => r.leadMs)
     .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
 
-  const dayStats = mergeDayStats(mergedRows, 30, nowMs);
-  const dailyMerges = mergesPerDay(mergedRows, 30, nowMs);
+  // Effective span in days for sparkline & PRs/day rate
+  let effectiveDays = windowDays ?? 30;
+  if (windowDays == null) {
+    const validTs = mergedRows
+      .map((r) => (r.at ? Date.parse(r.at) : NaN))
+      .filter((t) => Number.isFinite(t));
+    if (validTs.length) {
+      const minTs = Math.min(...validTs);
+      effectiveDays = Math.min(90, Math.max(7, Math.ceil((nowMs - minTs) / 86400000) || 1));
+    } else {
+      effectiveDays = 30;
+    }
+  }
+  const sparkDays = Math.min(90, Math.max(1, effectiveDays));
+  const dayStats = mergeDayStats(mergedRows, sparkDays, nowMs);
+  const dailyMerges = mergesPerDay(mergedRows, sparkDays, nowMs);
 
   return {
     tokens,
@@ -741,8 +776,8 @@ export function computeRepoOverview(
     prItemsCount: perKeyTotals.length,
     medianTokensPerPr: perKeyTotals.length ? medianMs(perKeyTotals) : null,
     avgTokensPerPr: perKeyTotals.length ? totalTokens / perKeyTotals.length : null,
-    merged30d: dayStats.total,
-    perDay30d: dayStats.perDay,
+    merged30d: mergedRows.length,
+    perDay30d: mergedRows.length / Math.max(1, effectiveDays),
     medianLeadMs: leads.length ? medianMs(leads) : null,
     avgLeadMs: leads.length ? leads.reduce((a, b) => a + b, 0) / leads.length : null,
     p90LeadMs: leads.length ? percentileMs(leads, 90) : null,

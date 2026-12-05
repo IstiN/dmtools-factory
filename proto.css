@@ -341,6 +341,11 @@ html, body { margin: 0; background: var(--canvas); color: var(--text); }
 .board__anBtn { color: var(--sea); border-color: rgba(0,246,255,0.35); background: rgba(0,246,255,0.04); }
 .board__anBtn:hover { border-color: var(--sea); background: rgba(0,246,255,0.1); box-shadow: 0 0 12px rgba(0,246,255,0.2); }
 .board__anBtn .iconIco { color: var(--sea); }
+.anHeadRow { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.anTimeFilter { display: inline-flex; align-items: center; gap: 4px; background: #0f1618; border: 1px solid var(--hairline-strong); border-radius: 999px; padding: 3px; }
+.anTimeBtn { background: transparent; border: 1px solid transparent; border-radius: 999px; color: var(--muted); font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; padding: 4px 11px; cursor: pointer; transition: color 0.14s, background 0.14s, border-color 0.14s; }
+.anTimeBtn:hover { color: #fff; background: rgba(255,255,255,0.04); }
+.anTimeBtn.is-active { color: var(--sea); background: rgba(0,246,255,0.12); border-color: rgba(0,246,255,0.45); font-weight: 600; }
 .anCompare { display: flex; flex-direction: column; gap: 14px; margin-top: 10px; }
 .anBarRow { background: rgba(255,255,255,0.02); border: 1px solid var(--hairline); border-radius: 10px; padding: 10px 14px; }
 .anBarRow__top { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; }

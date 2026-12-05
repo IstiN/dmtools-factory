@@ -1324,7 +1324,16 @@ type RepoBundle = {
   overview: RepoOverviewStats;
 };
 
-async function fetchFactoryBundle(idx: number, nowMs: number): Promise<RepoBundle> {
+let anWindowDays: number | null = 30;
+const analyticsArchiveCache: Record<string, ArchiveState> = {};
+
+function anWindowLabel(days: number | null): string {
+  if (days == null) return 'all-time';
+  if (days === 1) return '24h';
+  return days + 'd';
+}
+
+async function fetchFactoryBundle(idx: number, nowMs: number, windowDays: number | null = anWindowDays): Promise<RepoBundle> {
   const f = factories[idx];
   const snap = await loadFactory(idx).catch(() => null);
   const repo = snap?.repo ?? '';
@@ -1338,19 +1347,22 @@ async function fetchFactoryBundle(idx: number, nowMs: number): Promise<RepoBundl
       })
       .catch(() => null);
   }
-  let arch: ArchiveState | null = archiveCache[f.id] ?? null;
+  const cacheKey = f.id + ':' + (windowDays != null && windowDays <= 30 ? '30' : 'all');
+  let arch: ArchiveState | null = analyticsArchiveCache[cacheKey] ?? null;
   if ((!arch || Date.now() - arch.at >= ARCHIVE_TTL_MS) && repo) {
-    const sinceDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const sinceClause = windowDays != null && windowDays <= 30
+      ? ` merged:>${new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)}`
+      : '';
     const q = 'https://api.github.com/search/issues?q=' + encodeURIComponent(
-      `repo:${repo} is:pr is:merged ${qualifyAll('author', f.machineAuthors)} merged:>${sinceDate}`) + '&per_page=100';
-    const parsed = await fetchJson(q).then(mergedArchiveFromSearch).catch(() => null);
+      `repo:${repo} is:pr is:merged ${qualifyAll('author', f.machineAuthors)}${sinceClause}`) + '&per_page=100';
+    const parsed = await fetchJson(q).then((j) => mergedArchiveFromSearch(j, 100)).catch(() => null);
     arch = parsed
       ? { total: parsed.total, items: parsed.items, at: Date.now() }
       : { total: null, items: null, at: Date.now() };
-    archiveCache[f.id] = arch;
+    analyticsArchiveCache[cacheKey] = arch;
   }
   const mergedCards = snap?.lanes?.merged_recent ?? [];
-  const overview = computeRepoOverview(tMap, arch?.items ?? null, mergedCards, nowMs);
+  const overview = computeRepoOverview(tMap, arch?.items ?? null, mergedCards, nowMs, windowDays);
   return { factory: f, snap, tokensMap: tMap, archive: arch, overview };
 }
 
@@ -1406,33 +1418,41 @@ async function openAnalytics() {
   const tokChart = document.getElementById('an-tokens-chart') as HTMLElement;
   const leadChart = document.getElementById('an-lead-chart') as HTMLElement;
   const reposBox = document.getElementById('an-repos') as HTMLElement;
+  const tokLabel = document.getElementById('an-tokens-label');
+  const leadLabel = document.getElementById('an-lead-label');
+  const reposLabel = document.getElementById('an-repos-label');
 
-  summaryEl.textContent = 'Loading token streams and 30d merged PR history across ' + factories.length + ' repositories…';
+  const winLabel = anWindowLabel(anWindowDays);
+  if (tokLabel) tokLabel.textContent = 'Token spend & leg breakdown · by repository (' + winLabel + ')';
+  if (leadLabel) leadLabel.textContent = 'PR lead time (median · average · P90 · range) · ' + winLabel;
+  if (reposLabel) reposLabel.textContent = 'Repository cards · throughput, sparkline & per-leg tokens (' + winLabel + ')';
+
+  summaryEl.textContent = 'Loading token streams and ' + winLabel + ' merged PR history across ' + factories.length + ' repositories…';
   globalBox.innerHTML = '';
   tokChart.innerHTML = '';
   leadChart.innerHTML = '';
   reposBox.innerHTML = '';
 
   const nowMs = Date.now();
-  const bundles = await Promise.all(factories.map((_, idx) => fetchFactoryBundle(idx, nowMs)));
+  const bundles = await Promise.all(factories.map((_, idx) => fetchFactoryBundle(idx, nowMs, anWindowDays)));
   if (seq !== anSeq || modal.hidden || anView.hidden) return;
 
   const grandTotalTokens = bundles.reduce((s, b) => s + b.overview.totalTokens, 0);
   const grandRead = bundles.reduce((s, b) => s + (b.overview.tokens?.read ?? 0), 0);
   const grandWrite = bundles.reduce((s, b) => s + (b.overview.tokens?.write ?? 0), 0);
   const grandLegs = bundles.reduce((s, b) => s + (b.overview.tokens?.legs ?? 0), 0);
-  const grandMerged30d = bundles.reduce((s, b) => s + b.overview.merged30d, 0);
+  const grandMerged = bundles.reduce((s, b) => s + b.overview.merged30d, 0);
   const allMedians = bundles.map((b) => b.overview.medianLeadMs).filter((v): v is number => v != null && v > 0);
   const overallMedLead = allMedians.length ? medianMs(allMedians) : null;
 
   summaryEl.textContent =
     factories.length + ' repositories · ' + fmtTokens(grandTotalTokens) + ' total tokens across ' + grandLegs + ' agent legs · ' +
-    grandMerged30d + ' PRs merged in the last 30d';
+    grandMerged + ' PRs merged (' + winLabel + ')';
 
-  globalBox.appendChild(anChip('total tokens (all repos)', fmtTokens(grandTotalTokens), 'Read + Write across all published agents-tokens.json streams'));
+  globalBox.appendChild(anChip('total tokens (' + winLabel + ')', fmtTokens(grandTotalTokens), 'Read + Write across published agents-tokens.json streams in window'));
   globalBox.appendChild(anChip('read / write', 'R ' + fmtTokens(grandRead) + ' · W ' + fmtTokens(grandWrite), 'Read = prompt + cacheRead, Write = completion'));
-  globalBox.appendChild(anChip('agent legs', String(grandLegs), 'Total dev / review / rework leg executions recorded'));
-  globalBox.appendChild(anChip('merged (30d)', grandMerged30d + ' PRs', 'Merged machine PRs in the last 30 days across all repositories'));
+  globalBox.appendChild(anChip('agent legs (' + winLabel + ')', String(grandLegs), 'Total dev / review / rework leg executions recorded in window'));
+  globalBox.appendChild(anChip('merged (' + winLabel + ')', grandMerged + ' PRs', 'Merged machine PRs in window across all repositories'));
   globalBox.appendChild(anChip('median PR lead', overallMedLead != null ? humanize(overallMedLead) : '—', 'Median actual PR lead time (created → merged)'));
 
   // 1. Token spend & leg breakdown chart
@@ -1527,9 +1547,9 @@ async function openAnalytics() {
     const meta = document.createElement('span');
     meta.className = 'anBarRow__meta';
     meta.textContent = ov.merged30d
-      ? ov.merged30d + ' PRs (30d) · ' + ov.perDay30d.toFixed(1) + '/day' +
+      ? ov.merged30d + ' PRs (' + winLabel + ') · ' + ov.perDay30d.toFixed(1) + '/day' +
         (ov.minLeadMs != null && ov.maxLeadMs != null ? ' · range ' + humanize(ov.minLeadMs) + ' → ' + humanize(ov.maxLeadMs) : '')
-      : 'No merged PRs with timestamps in 30d window';
+      : 'No merged PRs with timestamps in ' + winLabel + ' window';
 
     const right = document.createElement('span');
     right.className = 'anBarRow__right';
@@ -1571,7 +1591,7 @@ async function openAnalytics() {
     leadChart.appendChild(row);
   });
 
-  // 3. Repository detail cards with 30d sparkline + KPI grid
+  // 3. Repository detail cards with sparkline + KPI grid
   bundles.forEach((b) => {
     const ov = b.overview;
     const card = document.createElement('div');
@@ -1587,7 +1607,7 @@ async function openAnalytics() {
     title.textContent = b.factory.name;
     const sub = document.createElement('span');
     sub.className = 'anCard__sub';
-    sub.textContent = ov.merged30d + ' merged · 30d';
+    sub.textContent = ov.merged30d + ' merged · ' + winLabel;
     head.appendChild(dot);
     head.appendChild(title);
     head.appendChild(sub);
@@ -1771,6 +1791,17 @@ if (anBtn) {
 }
 const anBack = document.getElementById('an-back') as HTMLElement | null;
 if (anBack) anBack.onclick = () => closeModal();
+const anTimeFilter = document.getElementById('an-time-filter');
+if (anTimeFilter) {
+  anTimeFilter.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement).closest('.anTimeBtn') as HTMLButtonElement | null;
+    if (!btn) return;
+    const raw = btn.dataset.days ?? '30';
+    anWindowDays = raw === 'all' ? null : Math.max(1, parseInt(raw, 10) || 30);
+    anTimeFilter.querySelectorAll('.anTimeBtn').forEach((b) => b.classList.toggle('is-active', b === btn));
+    openAnalytics();
+  });
+}
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !modal.hidden) closeModal();
 });
