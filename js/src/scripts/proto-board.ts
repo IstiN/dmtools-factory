@@ -12,6 +12,8 @@ import {
   type StatCard, type TokenRow, type TokenTotals, type ArchiveRow, type MergedArchive,
   parseModelPricing, ratesFor, rowCostUsd, type PricingTable,
 } from './boardStats';
+import * as planFit from './planFit.js';
+import type { PlanFitConfig, PlanFitPool, PlanFitTierVerdict } from './planFit.js';
 
 type Card = StatCard & {
   author?: string; assignee?: string; labels?: string[];
@@ -1354,6 +1356,27 @@ async function fetchPricing(repo: string): Promise<PricingTable | null> {
   return pricingTables[repo].table;
 }
 
+// EXPERIMENTAL subscriptions view — vendor tier config committed to THIS
+// repo (data/vendor-subscriptions.json, project-specific vendor data with
+// source_url + as_of + estimated flags riding alongside every number).
+// Fetched relative like the other repo assets. Same TTL pattern as
+// fetchPricing: a usable config caches for the session, but a NULL
+// (404 / network hiccup / malformed) expires with ARCHIVE_TTL_MS — a
+// transient failure must not pin the expander disabled for the whole
+// session, the next analytics open retries it. Honesty rule unchanged:
+// a failed fetch disables the view, never invented tiers.
+let vendorTiersCache: { config: PlanFitConfig | null; at: number } | undefined;
+
+async function fetchVendorTiers(): Promise<PlanFitConfig | null> {
+  const hit = vendorTiersCache;
+  if (hit && (hit.config || Date.now() - hit.at < ARCHIVE_TTL_MS)) return hit.config;
+  const parsed = await fetchJson('./data/vendor-subscriptions.json')
+    .then((d) => planFit.parseVendorTiers(d))
+    .catch(() => null);
+  vendorTiersCache = { config: parsed, at: Date.now() };
+  return vendorTiersCache.config;
+}
+
 function anWindowLabel(days: number | null): string {
   if (days == null) return 'all-time';
   if (days === 1) return '24h';
@@ -1462,7 +1485,10 @@ async function openAnalytics() {
   reposBox.innerHTML = '';
 
   const nowMs = Date.now();
-  const bundles = await Promise.all(factories.map((_, idx) => fetchFactoryBundle(idx, nowMs, anWindowDays)));
+  const [bundles, subCfg] = await Promise.all([
+    Promise.all(factories.map((_, idx) => fetchFactoryBundle(idx, nowMs, anWindowDays))),
+    fetchVendorTiers(),
+  ]);
   if (seq !== anSeq || modal.hidden || anView.hidden) return;
 
   const grandTotalTokens = bundles.reduce((s, b) => s + b.overview.totalTokens, 0);
@@ -1691,6 +1717,202 @@ async function openAnalytics() {
 
     reposBox.appendChild(card);
   });
+
+  // 4. EXPERIMENTAL — subscriptions (collapsed dashed expander; expanded =
+  // the real plan-fit view). Repos whose models carry no vendor scope stay
+  // silent — no invented coverage, same honesty rule as the paygo $.
+  const subBody = document.getElementById('an-sub-body') as HTMLElement | null;
+  if (subBody) renderSubFit(subBody, bundles, subCfg, nowMs, anWindowDays, winLabel);
+}
+
+/* ---------------- EXPERIMENTAL subscriptions view (plan fit) ---------------- */
+/* Math lives in planFit.js (ported from audit/fa-reporting-data/plan_fit.py);
+ * this is presentation only. Every number keeps its est/experimental marker. */
+
+function subFmtInt(n: number): string {
+  if (!Number.isFinite(n)) return '—';
+  if (n > 0 && n < 1) return '<1';
+  return Math.round(n).toLocaleString('en-US');
+}
+
+function subFmtTs(ms: number | null): string {
+  return ms != null ? new Date(ms).toISOString().slice(0, 16) + 'Z' : '—';
+}
+
+/** The "*" estimated marker — every derived-from-estimate number carries it. */
+function subEstMark(title: string): HTMLElement {
+  const s = document.createElement('span');
+  s.className = 'anSubFit__est';
+  s.textContent = '*';
+  s.title = title;
+  return s;
+}
+
+function subEstTitle(t: PlanFitTierVerdict): string {
+  const fields = Object.keys(t.estimatedFields)
+    .filter((k) => k.indexOf('cap') !== -1)
+    .map((k) => k + ': ' + t.estimatedFields[k])
+    .join(' | ');
+  return fields || 'cap estimated — vendor publishes no number';
+}
+
+function subVerdictText(t: PlanFitTierVerdict): string {
+  let v = t.soloFits ? 'solo fits' : 'needs k=' + t.k + ' parallel subs (' + t.binding + ')';
+  if (!t.soloFits && t.breachedWindows > 0) {
+    v += ' · solo throttles in ' + t.breachedWindows + ' fixed 5h window' + (t.breachedWindows === 1 ? '' : 's');
+    if (t.breachedWeeks > 0) v += ' + ' + t.breachedWeeks + ' breached week' + (t.breachedWeeks === 1 ? '' : 's');
+  }
+  if (t.capsEstimated) v += ' · CAPS ESTIMATED (unpublished)';
+  if (t.vendor === 'moonshot' && t.monthlyCap == null) v += ' · monthly pool undisclosed — monthly fit unverifiable';
+  return v;
+}
+
+function subPoolLine(pool: PlanFitPool, winLabel: string): string {
+  const unit = pool.unit === 'requests' ? 'req' : 'cr';
+  return pool.vendor + ' — unit: ' + pool.unit +
+    ' · Σ ' + subFmtInt(pool.total) + ' ' + unit + ' in ' + winLabel +
+    ' · sliding-5h peak ' + subFmtInt(pool.slidingPeak5h) + ' ' + unit +
+    ' @ ' + subFmtTs(pool.slidingPeakStartTs) +
+    ' · peak week ' + (pool.peakWeekName ?? '—') + ': ' + subFmtInt(pool.peakWeek) + ' ' + unit;
+}
+
+function subFitTable(pool: PlanFitPool): HTMLElement {
+  const table = document.createElement('table');
+  table.className = 'anSubFit__table';
+  const thead = document.createElement('thead');
+  const hr = document.createElement('tr');
+  ['tier', '$/mo', 'cap/5h', 'cap/week', 'solo fits?', 'k', 'cover $/mo', 'verdict (EXPERIMENTAL)']
+    .forEach((h) => {
+      const th = document.createElement('th');
+      th.textContent = h;
+      th.scope = 'col';
+      hr.appendChild(th);
+    });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  for (const t of pool.tiers) {
+    const tr = document.createElement('tr');
+    const cells: [string, boolean?][] = [
+      [t.vendor + ' ' + t.plan + ' ' + t.name, t.capsEstimated],
+      [fmtUsd(t.monthlyPrice)],
+      [t.per5hCap != null ? subFmtInt(t.per5hCap) : '—', t.capsEstimated && t.per5hCap != null],
+      [t.weeklyCap != null ? subFmtInt(t.weeklyCap) : '—', t.capsEstimated && t.weeklyCap != null],
+      [t.soloFits ? 'yes' : 'no'],
+      [String(t.k)],
+      [fmtUsd(t.coverUsd) + '/mo', t.capsEstimated],
+      [subVerdictText(t)],
+    ];
+    for (const [txt, est] of cells) {
+      const td = document.createElement('td');
+      td.textContent = txt;
+      if (est) td.appendChild(subEstMark(subEstTitle(t)));
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  return table;
+}
+
+function subRepoBlock(b: RepoBundle, fit: ReturnType<typeof planFit.planFit>, rows: TokenRow[], windowDays: number | null, winLabel: string): HTMLElement {
+  const box = document.createElement('div');
+  box.className = 'anSubFit__repo';
+
+  const head = document.createElement('div');
+  head.className = 'anSubFit__repoHead';
+  const dot = document.createElement('span');
+  dot.className = 'board__selectDot';
+  dot.style.background = b.factory.accent;
+  const name = document.createElement('span');
+  name.className = 'anSubFit__repoName';
+  name.textContent = b.factory.name;
+  const tag = document.createElement('span');
+  tag.className = 'anSubFit__repoTag';
+  tag.textContent = 'EXPERIMENTAL plan fit · ' + winLabel;
+  head.appendChild(dot);
+  head.appendChild(name);
+  head.appendChild(tag);
+  box.appendChild(head);
+
+  for (const pool of fit.pools) {
+    const line = document.createElement('p');
+    line.className = 'anSubFit__demand';
+    line.textContent = subPoolLine(pool, winLabel);
+    box.appendChild(line);
+    box.appendChild(subFitTable(pool));
+  }
+
+  // One TCO line per repo: the paygo $ re-uses the rowCost math ALREADY on
+  // the overview (no second pricing pass), the cover comes from the solver.
+  const cover = fit.cheapestCombo;
+  const partsLabel = cover.parts
+    .map((p) => p.k + '× ' + p.tier + ' (' + fmtUsd(p.costUsd) + '/mo' + (p.estimated ? ' *' : '') + ')')
+    .join(' + ');
+  const paygoUsd = b.overview.costUsd;
+  const days = windowDays ?? planFit.spanDays(rows);
+  const runRate = paygoUsd != null && days ? (paygoUsd * 30) / days : null;
+  const ratio = runRate ? cover.totalUsd / runRate : null;
+  const tco = document.createElement('p');
+  tco.className = 'anSubFit__tco';
+  tco.textContent = 'TCO (experimental): pay-as-you-go ' +
+    (paygoUsd != null ? fmtUsd(paygoUsd) + ' for ' + winLabel + (runRate != null ? ' ≈ ' + fmtUsd(runRate) + '/30d run-rate' : '')
+      : 'unavailable for this repo (no pricing table)') +
+    ' vs cheapest cover ' + partsLabel + ' = ' + fmtUsd(cover.totalUsd) + '/mo' +
+    (ratio != null ? ' — ' + ratio.toFixed(2) + '× the paygo run-rate' : '') +
+    ' (a subscription is a ceiling, not a meter).';
+  box.appendChild(tco);
+  return box;
+}
+
+function renderSubFit(
+  body: HTMLElement,
+  bundles: RepoBundle[],
+  cfg: PlanFitConfig | null,
+  nowMs: number,
+  windowDays: number | null,
+  winLabel: string,
+): void {
+  body.hidden = false;
+  body.innerHTML = '';
+
+  const head = document.createElement('p');
+  head.className = 'anSubFit__note';
+  head.textContent = 'EXPERIMENTAL — subscription plan fit from published vendor quota rules, computed on the same in-window tokens as the pay-as-you-go $ above (' + winLabel + '). Not a bill; every figure below is an estimate.';
+  body.appendChild(head);
+
+  if (!cfg) {
+    const p = document.createElement('p');
+    p.className = 'anSubFit__empty';
+    p.textContent = 'Vendor tier config unavailable (data/vendor-subscriptions.json missing or malformed) — the subscriptions view stays disabled rather than inventing tiers.';
+    body.appendChild(p);
+    return;
+  }
+
+  const cutoffMs = windowDays != null && windowDays > 0 ? nowMs - windowDays * 86400000 : null;
+  let rendered = 0;
+  for (const b of bundles) {
+    const rows = planFit.filterRowsByCutoff(
+      Object.values(b.tokensMap ?? {}).flatMap((r) => (Array.isArray(r) ? r : [])),
+      cutoffMs,
+    ) as TokenRow[];
+    if (!rows.length) continue;
+    const fit = planFit.planFit(rows, cfg);
+    if (!fit.pools.length) continue;
+    rendered += 1;
+    body.appendChild(subRepoBlock(b, fit, rows, windowDays, winLabel));
+  }
+  if (!rendered) {
+    const p = document.createElement('p');
+    p.className = 'anSubFit__empty';
+    p.textContent = 'No repository draws on a subscription-covered vendor pool (z.ai glm-* / Kimi Code kimi-*) in this period — nothing to fit, everything stays tokens-only.';
+    body.appendChild(p);
+  }
+
+  const foot = document.createElement('p');
+  foot.className = 'anSubFit__foot';
+  foot.textContent = '* estimated input — vendor publishes no cap (conservative low end of the removed legacy range; Kimi monthly pool undisclosed, not enforced). Sliding-5h peaks approximate the vendors\' rolling 5h clocks (window-alignment ±5h); promos / off-peak discounts NOT applied → conservative ceilings; legacy rows without a requests counter understate Kimi demand. k = naive parallel-sub minimum (k·cap ≥ every sliding-5h and weekly peak), no leg-packing — assumes legs can be pinned to k accounts; ToS / account-pooling constraints unaudited. Quota facts as of ' + cfg.asOf + ' — sources ride with data/vendor-subscriptions.json.';
+  body.appendChild(foot);
 }
 
 /* ---------------- boot ---------------- */
