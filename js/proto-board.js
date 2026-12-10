@@ -2866,15 +2866,25 @@ function renderSubFit(body, bundles, cfg, nowMs, windowDays, winLabel) {
     toggle.className = "anSubFit__toggle";
     const cbx = document.createElement("input");
     cbx.type = "checkbox";
+    cbx.className = "anSubFit__switch";
     cbx.checked = checked;
+    cbx.setAttribute("aria-label", SUB_LEVER_LABELS[key] + " (EST)");
     cbx.addEventListener("change", () => {
       if (key === "offpeak") subLeverOffpeak = cbx.checked;
       else subLeverFlash = cbx.checked;
       if (subFitLast) renderSubFit(subFitLast.body, subFitLast.bundles, subFitLast.cfg, subFitLast.nowMs, subFitLast.windowDays, subFitLast.winLabel);
     });
+    const track = document.createElement("span");
+    track.className = "anSubFit__track";
+    track.setAttribute("aria-hidden", "true");
+    const knob = document.createElement("span");
+    knob.className = "anSubFit__knob";
+    track.appendChild(knob);
     const toggleTxt = document.createElement("span");
+    toggleTxt.className = "anSubFit__toggleTxt";
     toggleTxt.textContent = SUB_LEVER_LABELS[key] + " (EST)";
     toggle.appendChild(cbx);
+    toggle.appendChild(track);
     toggle.appendChild(toggleTxt);
     toggles.appendChild(toggle);
   });

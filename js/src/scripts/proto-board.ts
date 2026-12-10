@@ -1982,16 +1982,28 @@ function renderSubFit(
   ([['offpeak', subLeverOffpeak], ['flash', subLeverFlash]] as [string, boolean][]).forEach(([key, checked]) => {
     const toggle = document.createElement('label');
     toggle.className = 'anSubFit__toggle';
+    // real checkbox under the hood (keyboard: space toggles; the label is
+    // the whole-row click target), the track is its styled sibling
     const cbx = document.createElement('input');
     cbx.type = 'checkbox';
+    cbx.className = 'anSubFit__switch';
     cbx.checked = checked;
+    cbx.setAttribute('aria-label', SUB_LEVER_LABELS[key as 'offpeak' | 'flash'] + ' (EST)');
     cbx.addEventListener('change', () => {
       if (key === 'offpeak') subLeverOffpeak = cbx.checked; else subLeverFlash = cbx.checked;
       if (subFitLast) renderSubFit(subFitLast.body, subFitLast.bundles, subFitLast.cfg, subFitLast.nowMs, subFitLast.windowDays, subFitLast.winLabel);
     });
+    const track = document.createElement('span');
+    track.className = 'anSubFit__track';
+    track.setAttribute('aria-hidden', 'true');
+    const knob = document.createElement('span');
+    knob.className = 'anSubFit__knob';
+    track.appendChild(knob);
     const toggleTxt = document.createElement('span');
+    toggleTxt.className = 'anSubFit__toggleTxt';
     toggleTxt.textContent = SUB_LEVER_LABELS[key as 'offpeak' | 'flash'] + ' (EST)';
     toggle.appendChild(cbx);
+    toggle.appendChild(track);
     toggle.appendChild(toggleTxt);
     toggles.appendChild(toggle);
   });

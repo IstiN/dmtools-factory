@@ -419,9 +419,18 @@ html, body { margin: 0; background: var(--canvas); color: var(--text); }
 .anSubFit__table th { color: var(--faint); font-weight: 600; font-size: 9.5px; letter-spacing: 0.1em; text-transform: uppercase; }
 .anSubFit__table td:first-child { color: #fff; white-space: nowrap; }
 .anSubFit__tco { margin: 0; font-family: var(--mono); font-size: 10.5px; line-height: 1.55; color: var(--sea); }
-.anSubFit__toggle { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
-.anSubFit__toggle input { accent-color: #f9a86b; width: 12px; height: 12px; }
-.anSubFit__toggle span { border-bottom: 1px dashed var(--hairline-strong); }
+.anSubFit__toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 26px; }
+/* Toggle switches (real checkbox underneath — keyboard + label click both
+   work); ON = --sea fill, OFF = muted track; subtle --ease slide. */
+.anSubFit__toggle { position: relative; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.anSubFit__toggle:hover .anSubFit__track { border-color: var(--faint); }
+.anSubFit__switch { position: absolute; opacity: 0; width: 46px; height: 24px; margin: 0; cursor: pointer; }
+.anSubFit__track { position: relative; flex: none; width: 44px; height: 24px; border-radius: 999px; background: var(--hairline-strong); border: 1px solid var(--hairline-strong); transition: background 0.18s var(--ease), border-color 0.18s var(--ease); }
+.anSubFit__knob { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: var(--muted); transition: transform 0.18s var(--ease), background 0.18s var(--ease); }
+.anSubFit__switch:checked + .anSubFit__track { background: rgba(0, 246, 255, 0.22); border-color: var(--sea); }
+.anSubFit__switch:checked + .anSubFit__track .anSubFit__knob { transform: translateX(20px); background: var(--sea); }
+.anSubFit__switch:focus-visible + .anSubFit__track { outline: 1px solid var(--sea); outline-offset: 2px; }
+.anSubFit__toggleTxt { border-bottom: 1px dashed var(--hairline-strong); }
 .anSubFit__best { border: 1px solid var(--hairline-strong); border-radius: 8px; padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
 .anSubFit__bestHead { margin: 0; font-family: var(--mono); font-size: 12px; font-weight: 600; color: #fff; }
 .anSubFit__steps, .anSubFit__why { margin: 0; font-family: var(--mono); font-size: 10.5px; line-height: 1.5; color: var(--muted); }
