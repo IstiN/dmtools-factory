@@ -24,6 +24,11 @@
     show on cards, and a board-level value-stream strip aggregates phases,
     rework and token spend. Stale snapshots announce themselves.
 
+    #4 cost views: the $ rendering (Σ$ pill, card Σ$ chips, drawer rows)
+    is the labeled PAY-AS-YOU-GO view (view label + one-line legend);
+    a collapsed Experimental — subscriptions expander holds a placeholder
+    explanation only. No costs in the snapshot → neither view renders.
+
     DEPLOY:
       1. Copy this folder.
       2. Edit config.js — factories[] + lanes + backlogColumns (all knobs
@@ -90,7 +95,16 @@
       <span class="pill" id="tick-pill">tick: —</span>
       <span class="pill" id="counts-pill"></span>
       <span class="pill" id="backlog-pill"></span>
-      <span class="pill" id="cost-pill" hidden title="model spend (14d)"></span>
+      <span class="cost-views" id="cost-views" hidden>
+        <span class="cv-label" title="cost view — pay-as-you-go (list prices &times; tokens)">Pay-as-you-go</span>
+        <span class="pill" id="cost-pill" hidden title="model spend (14d)"></span>
+        <span class="cv-legend">list prices &times; tokens &middot; cacheRead priced per model-pricing.json</span>
+      </span>
+      <details class="cost-exp" id="cost-exp" hidden>
+        <summary title="experimental cost view — no numbers, placeholder only">Experimental — subscriptions</summary>
+        <span class="cost-exp-body">Subscription-based cost estimate (&ldquo;plan fit&rdquo;) — coming later.
+          No numbers yet: the two accounting modes answer different questions and are never mixed into one figure.</span>
+      </details>
       <span class="pill" id="repo-pill"></span>
       <span class="pill" id="schema-pill">schema 2</span>
     </section>

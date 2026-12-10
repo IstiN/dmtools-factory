@@ -56,6 +56,12 @@
  * chip and the drawer total row, the flow-strip chip gains the board Σ$,
  * and the header gains the tick-published global Σ$ pill (st.costs — all
  * cards, 14d window; hidden when the snapshot carries no costs).
+ *
+ * #4 (cost views): the $ surfaces are two labeled views — PAY-AS-YOU-GO
+ * (default: this pill, the card Σ$ chips, the drawer rows — engine math,
+ * unchanged) gains a view label + one-line legend; EXPERIMENTAL —
+ * subscriptions is a collapsed placeholder, explanation only, never a
+ * number. No costs → both views hidden, the board renders as before.
  */
 (function () {
   'use strict';
@@ -811,6 +817,21 @@
     } else {
       costPill.hidden = true;
     }
+    // #4: the cost surfaces form two labeled views. PAY-AS-YOU-GO is the
+    // default and wraps the EXISTING engine-computed $ rendering (this
+    // pill, the card Σ$ chips, the drawer rows — no math changes) with a
+    // view label + one-line legend; EXPERIMENTAL — subscriptions is the
+    // collapsed placeholder (explanation only, never a number — the two
+    // accounting modes must not mix). No costs in the snapshot → both
+    // stay hidden: the tokens-only board renders exactly as before #4.
+    // Cache-drift stubs mirror costPill above: a stale app.js next to a
+    // newer board.html must degrade, not throw on first paint.
+    var hasCosts = !!(st.costs && st.costs.usd14d != null);
+    var costViewsEl = document.getElementById('cost-views') ||
+      { hidden: true };
+    var costExpEl = document.getElementById('cost-exp') || { hidden: true };
+    costViewsEl.hidden = !hasCosts;
+    costExpEl.hidden = !hasCosts;
     document.getElementById('repo-pill').textContent = st.repo || '';
     document.getElementById('schema-pill').textContent =
       'schema ' + (st.schema || 1);
