@@ -194,17 +194,20 @@
   /**
    * Quota demand of one leg row in the vendor's unit: z.ai credits via the
    * per-model coefficients (cacheRead counts at m.cacheRead), Kimi requests.
-   * With promos ON (EST): swap the model's half-rate coefficients inside its
-   * documented [promo_from, promo_until] date window (date-string compare,
-   * UTC) and multiply z.ai credits by the off-peak factor outside the peak
-   * hours. Unknown models stay 0 — never an invented coefficient.
+   * Independent EST levers (documented vendor promos):
+   *   levers.flash   — swap the model's half-rate coefficients inside its
+   *                    documented [promo_from, promo_until] date window
+   *   levers.offpeak — multiply z.ai credits by the off-peak factor outside
+   *                    the peak hours
+   * Unknown models stay 0 — never an invented coefficient.
    */
-  function rowDemand(row, vendor, cfg, reqCoeff, promos) {
+  function rowDemand(row, vendor, cfg, reqCoeff, levers) {
+    var L = levers === true ? { flash: true, offpeak: true } : (levers || {});
     if (vendor === 'moonshot') return rowRequests(row, reqCoeff);
     var mult = cfg.multipliers[row && row.model] || null;
     if (!mult) return 0;
     var inp = mult.input, ca = mult.cacheRead, ou = mult.output;
-    if (promos && mult.promo) {
+    if (L.flash && mult.promo) {
       var day = typeof row.at === 'string' && row.at.length >= 10 ? row.at.slice(0, 10) : '';
       if (day && mult.promoFrom <= day && day <= mult.promoUntil) {
         inp = mult.promo.input;
@@ -214,7 +217,7 @@
     }
     var cacheRaw = row.cacheRead != null ? row.cacheRead : row.cache_read;
     var v = ((+row.prompt || 0) * inp + (+cacheRaw || 0) * ca + (+row.completion || 0) * ou) / CREDITS_PER;
-    if (promos && cfg.offpeak && !inPeakHours(Date.parse(row.at), cfg.offpeak)) v *= cfg.offpeak.factor;
+    if (L.offpeak && cfg.offpeak && !inPeakHours(Date.parse(row.at), cfg.offpeak)) v *= cfg.offpeak.factor;
     return v;
   }
 
@@ -491,7 +494,11 @@
    * + off-peak discount to the z.ai demand before every computation.
    */
   function planFit(rows, cfg, reqCoeff, opts) {
-    var promos = !!(opts && opts.promos);
+    opts = opts || {};
+    var levers = {
+      flash: opts.flash != null ? !!opts.flash : !!opts.promos,
+      offpeak: opts.offpeak != null ? !!opts.offpeak : !!opts.promos,
+    };
     var coeff = typeof reqCoeff === 'number' && reqCoeff > 0
       ? reqCoeff
       : (cfg && cfg.requestsCoefficient) || 1;
@@ -506,7 +513,7 @@
       var vtiers = cfg.tiers.filter(function (t) { return t.vendor === vendor; });
       var vrows = rows.filter(function (r) { return vendorOf(r && r.model, vtiers) === vendor; });
       if (!vrows.length) continue;
-      var valueFn = function (r) { return rowDemand(r, vendor, cfg, coeff, promos); };
+      var valueFn = function (r) { return rowDemand(r, vendor, cfg, coeff, levers); };
       var events = demandEvents(vrows, valueFn);
       if (!events.length) continue; // scoped rows exist but none carry a quota value
       var stats = demandStats(events);
@@ -559,7 +566,7 @@
     totalUsd = Math.round(totalUsd * 100) / 100;
     return {
       pools: pools,
-      cheapestCombo: { parts: parts, totalUsd: totalUsd, anyEstimated: anyEstimated, promos: promos },
+      cheapestCombo: { parts: parts, totalUsd: totalUsd, anyEstimated: anyEstimated, levers: levers },
     };
   }
 

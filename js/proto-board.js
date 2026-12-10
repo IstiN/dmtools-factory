@@ -164,12 +164,13 @@ var require_planFit = __commonJS({
         var h = d.getUTCHours();
         return day >= 1 && day <= 5 && h >= offpeak.fromH && h < offpeak.toH;
       }
-      function rowDemand(row, vendor, cfg, reqCoeff, promos) {
+      function rowDemand(row, vendor, cfg, reqCoeff, levers) {
+        var L = levers === true ? { flash: true, offpeak: true } : levers || {};
         if (vendor === "moonshot") return rowRequests(row, reqCoeff);
         var mult = cfg.multipliers[row && row.model] || null;
         if (!mult) return 0;
         var inp = mult.input, ca = mult.cacheRead, ou = mult.output;
-        if (promos && mult.promo) {
+        if (L.flash && mult.promo) {
           var day = typeof row.at === "string" && row.at.length >= 10 ? row.at.slice(0, 10) : "";
           if (day && mult.promoFrom <= day && day <= mult.promoUntil) {
             inp = mult.promo.input;
@@ -179,7 +180,7 @@ var require_planFit = __commonJS({
         }
         var cacheRaw = row.cacheRead != null ? row.cacheRead : row.cache_read;
         var v = ((+row.prompt || 0) * inp + (+cacheRaw || 0) * ca + (+row.completion || 0) * ou) / CREDITS_PER;
-        if (promos && cfg.offpeak && !inPeakHours(Date.parse(row.at), cfg.offpeak)) v *= cfg.offpeak.factor;
+        if (L.offpeak && cfg.offpeak && !inPeakHours(Date.parse(row.at), cfg.offpeak)) v *= cfg.offpeak.factor;
         return v;
       }
       function fefoSimulate(events, tier, k) {
@@ -420,7 +421,11 @@ var require_planFit = __commonJS({
         };
       }
       function planFit3(rows, cfg, reqCoeff, opts) {
-        var promos = !!(opts && opts.promos);
+        opts = opts || {};
+        var levers = {
+          flash: opts.flash != null ? !!opts.flash : !!opts.promos,
+          offpeak: opts.offpeak != null ? !!opts.offpeak : !!opts.promos
+        };
         var coeff = typeof reqCoeff === "number" && reqCoeff > 0 ? reqCoeff : cfg && cfg.requestsCoefficient || 1;
         var vendors = [];
         var seen = /* @__PURE__ */ Object.create(null);
@@ -441,7 +446,7 @@ var require_planFit = __commonJS({
           });
           if (!vrows.length) continue;
           var valueFn = function(r) {
-            return rowDemand(r, vendor, cfg, coeff, promos);
+            return rowDemand(r, vendor, cfg, coeff, levers);
           };
           var events = demandEvents(vrows, valueFn);
           if (!events.length) continue;
@@ -495,7 +500,7 @@ var require_planFit = __commonJS({
         totalUsd = Math.round(totalUsd * 100) / 100;
         return {
           pools,
-          cheapestCombo: { parts, totalUsd, anyEstimated, promos }
+          cheapestCombo: { parts, totalUsd, anyEstimated, levers }
         };
       }
       return {
@@ -2740,7 +2745,7 @@ function subFitTable(pool) {
   table.appendChild(tbody);
   return table;
 }
-function subBestBlock(pool, part) {
+function subBestBlock(pool, part, paygoRunRate, leversOn) {
   const box = document.createElement("div");
   box.className = "anSubFit__best";
   const head = document.createElement("p");
@@ -2750,10 +2755,20 @@ function subBestBlock(pool, part) {
   const tier = pool.tiers.find((t) => t.plan + " " + t.name === part.tier);
   const step = document.createElement("p");
   step.className = "anSubFit__steps";
+  const naiveUsd = part.naiveK * part.price;
+  let line = "naive k=" + part.naiveK + " \u2192 " + fmtUsd(naiveUsd) + "/mo";
   if (part.fitted === "fefo") {
-    step.textContent = "naive k=" + part.naiveK + " (lower bound) \u2192 FEFO k=" + part.k + " (factory-realistic FEFO drain, zero breaches)";
-    if (part.estimated) step.appendChild(subEstMark(subEstTitle(tier)));
-    box.appendChild(step);
+    line += " \xB7 FEFO k=" + part.k + " \u2192 " + fmtUsd(part.costUsd) + "/mo";
+  } else {
+    line += " \xB7 FEFO infeasible (" + (tier && tier.fefo.overCapRows ? tier.fefo.overCapRows : 0) + " over-cap legs)";
+  }
+  line += " \xB7 paygo now" + (paygoRunRate != null ? " \u2248 " + fmtUsd(paygoRunRate) + "/30d" : " $ unavailable (no pricing table)");
+  if (leversOn) {
+    step.appendChild(subEstMark("promo-adjusted figures (EST) \u2014 documented vendor promos, boundary semantics approximated"));
+  }
+  step.appendChild(document.createTextNode(line));
+  box.appendChild(step);
+  if (part.fitted === "fefo") {
     const why = document.createElement("p");
     why.className = "anSubFit__why";
     if (part.k > 1 && part.fefo.breachesAtLowerK != null) {
@@ -2762,10 +2777,12 @@ function subBestBlock(pool, part) {
       why.textContent = "FEFO: a single account covers the window (zero breaches; drain @ " + part.fefo.fullActivationTs + ")";
     }
     box.appendChild(why);
-  } else {
-    const capTxt = tier && tier.per5hCap != null ? subFmtInt(tier.per5hCap) + " " + (pool.unit === "requests" ? "req" : "cr") : "per-5h";
-    step.textContent = "naive k=" + part.naiveK + " (lower bound) \u2014 FEFO unresolved: " + (tier && tier.fefo.overCapRows ? tier.fefo.overCapRows + " legs exceed the " + capTxt + " 5h cap (max single leg " + subFmtInt(tier.fefo.maxSingleRow) + ")" : tier && tier.fefo.reason ? tier.fefo.reason : "") + " \xB7 the naive cover is a bound the drain cannot meet";
-    box.appendChild(step);
+  } else if (tier && tier.fefo.overCapRows) {
+    const capTxt = tier.per5hCap != null ? subFmtInt(tier.per5hCap) + " " + (pool.unit === "requests" ? "req" : "cr") : "per-5h";
+    const why = document.createElement("p");
+    why.className = "anSubFit__why";
+    why.textContent = "FEFO cannot drain this tier: " + tier.fefo.overCapRows + " legs exceed the " + capTxt + " 5h cap (max single leg " + subFmtInt(tier.fefo.maxSingleRow) + ") \u2014 legs cannot be split mid-window.";
+    box.appendChild(why);
   }
   return box;
 }
@@ -2780,9 +2797,17 @@ function subRepoBlock(b, fit, rows, windowDays, winLabel) {
   const name = document.createElement("span");
   name.className = "anSubFit__repoName";
   name.textContent = b.factory.name;
+  const paygoUsd = b.overview.costUsd;
+  const days = windowDays ?? planFit.spanDays(rows);
+  const paygoRunRate = paygoUsd != null && days ? paygoUsd * 30 / days : null;
+  const leversOn = fit.cheapestCombo.levers.offpeak || fit.cheapestCombo.levers.flash;
   const tag = document.createElement("span");
   tag.className = "anSubFit__repoTag";
-  tag.textContent = "EXPERIMENTAL plan fit \xB7 " + winLabel + (fit.cheapestCombo.promos ? " \xB7 promos ON (EST)" : "");
+  const leverTags = [
+    fit.cheapestCombo.levers.offpeak ? "off-peak" : null,
+    fit.cheapestCombo.levers.flash ? "flash" : null
+  ].filter(Boolean);
+  tag.textContent = "EXPERIMENTAL plan fit \xB7 " + winLabel + (leversOn ? " \xB7 EST levers: " + leverTags.join(" + ") : "");
   head.appendChild(dot);
   head.appendChild(name);
   head.appendChild(tag);
@@ -2793,7 +2818,7 @@ function subRepoBlock(b, fit, rows, windowDays, winLabel) {
     line.textContent = subPoolLine(pool, winLabel);
     box.appendChild(line);
     const part = fit.cheapestCombo.parts.find((p) => p.vendor === pool.vendor);
-    if (part) box.appendChild(subBestBlock(pool, part));
+    if (part) box.appendChild(subBestBlock(pool, part, paygoRunRate, leversOn));
     const det = document.createElement("details");
     det.className = "anSubFit__all";
     const sum = document.createElement("summary");
@@ -2804,9 +2829,7 @@ function subRepoBlock(b, fit, rows, windowDays, winLabel) {
   }
   const cover = fit.cheapestCombo;
   const partsLabel = cover.parts.map((p) => p.k + "\xD7 " + p.tier + " (" + fmtUsd(p.costUsd) + "/mo" + (p.estimated ? " *" : "") + (p.fitted === "fefo" ? " \xB7 FEFO" : " \xB7 lower bound") + ")").join(" + ");
-  const paygoUsd = b.overview.costUsd;
-  const days = windowDays ?? planFit.spanDays(rows);
-  const runRate = paygoUsd != null && days ? paygoUsd * 30 / days : null;
+  const runRate = paygoRunRate;
   const ratio = runRate ? cover.totalUsd / runRate : null;
   const tco = document.createElement("p");
   tco.className = "anSubFit__tco";
@@ -2814,7 +2837,12 @@ function subRepoBlock(b, fit, rows, windowDays, winLabel) {
   box.appendChild(tco);
   return box;
 }
-var subPromos = false;
+var subLeverOffpeak = false;
+var subLeverFlash = false;
+var SUB_LEVER_LABELS = {
+  offpeak: "off-peak \u221250% (outside Mon-Fri 06:00-10:00 UTC)",
+  flash: "flash half-rate (limited-time)"
+};
 var subFitLast = null;
 function renderSubFit(body, bundles, cfg, nowMs, windowDays, winLabel) {
   body.hidden = false;
@@ -2831,20 +2859,26 @@ function renderSubFit(body, bundles, cfg, nowMs, windowDays, winLabel) {
     body.appendChild(p);
     return;
   }
-  const toggle = document.createElement("label");
-  toggle.className = "anSubFit__toggle";
-  const cb = document.createElement("input");
-  cb.type = "checkbox";
-  cb.checked = subPromos;
-  cb.addEventListener("change", () => {
-    subPromos = cb.checked;
-    if (subFitLast) renderSubFit(subFitLast.body, subFitLast.bundles, subFitLast.cfg, subFitLast.nowMs, subFitLast.windowDays, subFitLast.winLabel);
+  const toggles = document.createElement("div");
+  toggles.className = "anSubFit__toggles";
+  [["offpeak", subLeverOffpeak], ["flash", subLeverFlash]].forEach(([key, checked]) => {
+    const toggle = document.createElement("label");
+    toggle.className = "anSubFit__toggle";
+    const cbx = document.createElement("input");
+    cbx.type = "checkbox";
+    cbx.checked = checked;
+    cbx.addEventListener("change", () => {
+      if (key === "offpeak") subLeverOffpeak = cbx.checked;
+      else subLeverFlash = cbx.checked;
+      if (subFitLast) renderSubFit(subFitLast.body, subFitLast.bundles, subFitLast.cfg, subFitLast.nowMs, subFitLast.windowDays, subFitLast.winLabel);
+    });
+    const toggleTxt = document.createElement("span");
+    toggleTxt.textContent = SUB_LEVER_LABELS[key] + " (EST)";
+    toggle.appendChild(cbx);
+    toggle.appendChild(toggleTxt);
+    toggles.appendChild(toggle);
   });
-  const toggleTxt = document.createElement("span");
-  toggleTxt.textContent = "apply documented promos (EST) \u2014 flash half-rate 11-24\u219212-24 + off-peak \u221250%";
-  toggle.appendChild(cb);
-  toggle.appendChild(toggleTxt);
-  body.appendChild(toggle);
+  body.appendChild(toggles);
   const cutoffMs = windowDays != null && windowDays > 0 ? nowMs - windowDays * 864e5 : null;
   let rendered = 0;
   for (const b of bundles) {
@@ -2853,7 +2887,7 @@ function renderSubFit(body, bundles, cfg, nowMs, windowDays, winLabel) {
       cutoffMs
     );
     if (!rows.length) continue;
-    const fit = planFit.planFit(rows, cfg, void 0, { promos: subPromos });
+    const fit = planFit.planFit(rows, cfg, void 0, { offpeak: subLeverOffpeak, flash: subLeverFlash });
     if (!fit.pools.length) continue;
     rendered += 1;
     body.appendChild(subRepoBlock(b, fit, rows, windowDays, winLabel));
@@ -2866,7 +2900,7 @@ function renderSubFit(body, bundles, cfg, nowMs, windowDays, winLabel) {
   }
   const foot = document.createElement("p");
   foot.className = "anSubFit__foot";
-  foot.textContent = "* estimated input \u2014 vendor publishes no cap (conservative low end of the removed legacy range; Kimi monthly pool undisclosed, not enforced). Sliding-5h peaks approximate the vendors' rolling 5h clocks (window-alignment \xB15h); " + (subPromos ? "promos ON (EST): documented flash half-rate coefficients (until 2026-12-24) + off-peak \u221250% outside Mon-Fri 06:00-10:00 UTC applied \u2014 boundary semantics approximated, EST numbers, not quoted rates;" : "promos OFF \u2192 conservative ceilings (toggle above for the EST promo-adjusted view);") + " legacy rows without a requests counter understate Kimi demand. naive k = parallel-sub lower bound (k\xB7cap \u2265 every sliding-5h and weekly peak, no leg-packing); FEFO k = minimal zero-breach account count under the factory's first-in-first-out drain (verify: differential-tested identical against the offline plan_fit analyzer). ToS / account-pooling constraints unaudited. Quota facts as of " + cfg.asOf + " \u2014 sources ride with data/vendor-subscriptions.json.";
+  foot.textContent = "* estimated input \u2014 vendor publishes no cap (conservative low end of the removed legacy range; Kimi monthly pool undisclosed, not enforced). Sliding-5h peaks approximate the vendors' rolling 5h clocks (window-alignment \xB15h); " + (subLeverOffpeak || subLeverFlash ? "EST levers ON: " + [subLeverFlash ? "flash half-rate coefficients (until 2026-12-24)" : null, subLeverOffpeak ? "off-peak \u221250% outside Mon-Fri 06:00-10:00 UTC" : null].filter(Boolean).join(" + ") + " applied \u2014 boundary semantics approximated, EST numbers, not quoted rates;" : "levers OFF \u2192 conservative ceilings (toggles above for the EST promo-adjusted view);") + " legacy rows without a requests counter understate Kimi demand. naive k = parallel-sub lower bound (k\xB7cap \u2265 every sliding-5h and weekly peak, no leg-packing); FEFO k = minimal zero-breach account count under the factory's first-in-first-out drain (verify: differential-tested identical against the offline plan_fit analyzer). ToS / account-pooling constraints unaudited. Quota facts as of " + cfg.asOf + " \u2014 sources ride with data/vendor-subscriptions.json.";
   body.appendChild(foot);
 }
 function setActive(i) {
