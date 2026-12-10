@@ -388,7 +388,7 @@ suite('factoryPlanFit — module surface (browser global + test double-load)', f
     assert.contains(bundle, 'an-sub-body');
     assert.contains(bundle, 'renderSubFit');
     assert.contains(bundle, 'EXPERIMENTAL', 'the view self-labels as experimental');
-    assert.contains(bundle, 'vendorTiersCache', 'config fetched once per session like the other assets');
+    assert.contains(bundle, 'vendorTiersCache', 'config cache follows the fetchPricing TTL pattern (null expires, usable config sticks)');
     // the expander markup itself lives in the two proto-board pages
     ['index.html', 'proto.html'].forEach(function (page) {
       var src = file_read({ path: page });

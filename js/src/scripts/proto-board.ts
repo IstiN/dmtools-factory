@@ -1359,17 +1359,22 @@ async function fetchPricing(repo: string): Promise<PricingTable | null> {
 // EXPERIMENTAL subscriptions view — vendor tier config committed to THIS
 // repo (data/vendor-subscriptions.json, project-specific vendor data with
 // source_url + as_of + estimated flags riding alongside every number).
-// Fetched relative like the other repo assets; missing/malformed config
-// caches null and the view says so instead of inventing tiers.
-let vendorTiersCache: PlanFitConfig | null | undefined;
+// Fetched relative like the other repo assets. Same TTL pattern as
+// fetchPricing: a usable config caches for the session, but a NULL
+// (404 / network hiccup / malformed) expires with ARCHIVE_TTL_MS — a
+// transient failure must not pin the expander disabled for the whole
+// session, the next analytics open retries it. Honesty rule unchanged:
+// a failed fetch disables the view, never invented tiers.
+let vendorTiersCache: { config: PlanFitConfig | null; at: number } | undefined;
 
 async function fetchVendorTiers(): Promise<PlanFitConfig | null> {
-  if (vendorTiersCache !== undefined) return vendorTiersCache;
+  const hit = vendorTiersCache;
+  if (hit && (hit.config || Date.now() - hit.at < ARCHIVE_TTL_MS)) return hit.config;
   const parsed = await fetchJson('./data/vendor-subscriptions.json')
     .then((d) => planFit.parseVendorTiers(d))
     .catch(() => null);
-  vendorTiersCache = parsed;
-  return vendorTiersCache;
+  vendorTiersCache = { config: parsed, at: Date.now() };
+  return vendorTiersCache.config;
 }
 
 function anWindowLabel(days: number | null): string {

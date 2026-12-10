@@ -2218,10 +2218,11 @@ async function fetchPricing(repo) {
 }
 var vendorTiersCache;
 async function fetchVendorTiers() {
-  if (vendorTiersCache !== void 0) return vendorTiersCache;
+  const hit = vendorTiersCache;
+  if (hit && (hit.config || Date.now() - hit.at < ARCHIVE_TTL_MS)) return hit.config;
   const parsed = await fetchJson("./data/vendor-subscriptions.json").then((d) => planFit.parseVendorTiers(d)).catch(() => null);
-  vendorTiersCache = parsed;
-  return vendorTiersCache;
+  vendorTiersCache = { config: parsed, at: Date.now() };
+  return vendorTiersCache.config;
 }
 function anWindowLabel(days) {
   if (days == null) return "all-time";
