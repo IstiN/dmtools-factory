@@ -95,7 +95,7 @@ export type PlanFitComboPart = {
 
 export type PlanFitResult = {
   pools: PlanFitPool[];
-  cheapestCombo: { parts: PlanFitComboPart[]; totalUsd: number; anyEstimated: boolean; promos: boolean };
+  cheapestCombo: { parts: PlanFitComboPart[]; totalUsd: number; anyEstimated: boolean; levers: { flash: boolean; offpeak: boolean } };
 };
 
 declare const planFit: {
@@ -104,7 +104,7 @@ declare const planFit: {
   vendorOf(model: unknown, tiers: PlanFitTier[]): string | null;
   rowCredits(row: unknown, mult: PlanFitMult | null): number;
   rowRequests(row: unknown, coeff: number): number;
-  rowDemand(row: unknown, vendor: string, cfg: PlanFitConfig, reqCoeff: number, promos: boolean): number;
+  rowDemand(row: unknown, vendor: string, cfg: PlanFitConfig, reqCoeff: number, levers: { flash: boolean; offpeak: boolean }): number;
   filterRowsByCutoff(rows: unknown[], cutoffMs: number | null): unknown[];
   spanDays(rows: { at?: string | null }[]): number | null;
   demandEvents(rows: unknown[], valueFn: (row: unknown) => number): PlanFitDemandEvent[];
@@ -116,7 +116,7 @@ declare const planFit: {
   solveTier(stats: PlanFitStats, tier: PlanFitTier): PlanFitTierVerdict;
   fefoSimulate(events: PlanFitDemandEvent[], tier: PlanFitTier, k: number): { breaches: number; firstBreachTs: number | null; fullActivationTs: number | null };
   fefoSolve(events: PlanFitDemandEvent[], tier: PlanFitTier, kNaive: number): PlanFitFefo;
-  planFit(rows: unknown[], cfg: PlanFitConfig, reqCoeff?: number, opts?: { promos?: boolean }): PlanFitResult;
+  planFit(rows: unknown[], cfg: PlanFitConfig, reqCoeff?: number, opts?: { promos?: boolean; offpeak?: boolean; flash?: boolean }): PlanFitResult;
 };
 
 export default planFit;
