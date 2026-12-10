@@ -1,5 +1,7 @@
 // Pure board-stats helpers for the /proto/ factory board.
 // Everything here must stay DOM-free so vitest can run it headless.
+// Test bundle (behavioral unit tests, loadModule evals CommonJS):
+//   npx -y esbuild@0.28.2 js/src/scripts/boardStats.ts --bundle --format=cjs --outfile=js/boardStats.js
 
 export type TokenRow = {
   leg?: string | null;
@@ -142,14 +144,15 @@ export function ratesFor(pricing: PricingTable | null, model: unknown): ModelRat
 }
 
 /** The cost rule per token row, rounded to 1e-6 USD — float noise never
- * reaches the board. null when rates are missing (never a fake 0). */
+ * reaches the board. cacheRead falls back `+row.cacheRead ||
+ * +row.cache_read || 0` — the ENGINE's exact expression (factoryState.js
+ * rowCost; producer-drift tolerance, zero-safe). null when rates are
+ * missing (never a fake 0). */
 export function rowCostUsd(row: TokenRow, rates: ModelRates): number | null {
   if (!row || !rates) return null;
-  const cacheRaw = row.cacheRead == null ? (row as { cache_read?: unknown }).cache_read : row.cacheRead;
-  const cacheRead = typeof cacheRaw === 'number' ? cacheRaw : typeof cacheRaw === 'string' && cacheRaw !== '' && !Number.isNaN(+cacheRaw) ? +cacheRaw : 0;
   const cost = rates.input / 1e6 * (+row.prompt || 0) +
     rates.output / 1e6 * (+row.completion || 0) +
-    (rates.cacheRead || 0) / 1e6 * (+cacheRead || 0);
+    (rates.cacheRead || 0) / 1e6 * (+row.cacheRead || +(row as { cache_read?: unknown }).cache_read || 0);
   return Math.round(cost * 1e6) / 1e6;
 }
 

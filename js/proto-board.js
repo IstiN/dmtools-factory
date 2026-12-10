@@ -128,9 +128,7 @@ function ratesFor(pricing, model) {
 }
 function rowCostUsd(row, rates) {
   if (!row || !rates) return null;
-  const cacheRaw = row.cacheRead == null ? row.cache_read : row.cacheRead;
-  const cacheRead = typeof cacheRaw === "number" ? cacheRaw : typeof cacheRaw === "string" && cacheRaw !== "" && !Number.isNaN(+cacheRaw) ? +cacheRaw : 0;
-  const cost = rates.input / 1e6 * (+row.prompt || 0) + rates.output / 1e6 * (+row.completion || 0) + (rates.cacheRead || 0) / 1e6 * (+cacheRead || 0);
+  const cost = rates.input / 1e6 * (+row.prompt || 0) + rates.output / 1e6 * (+row.completion || 0) + (rates.cacheRead || 0) / 1e6 * (+row.cacheRead || +row.cache_read || 0);
   return Math.round(cost * 1e6) / 1e6;
 }
 function searchCount(json) {
@@ -1840,10 +1838,11 @@ var analyticsArchiveCache = {};
 var pricingTables = {};
 async function fetchPricing(repo) {
   if (!repo) return null;
-  if (Object.prototype.hasOwnProperty.call(pricingTables, repo)) return pricingTables[repo];
+  const hit = pricingTables[repo];
+  if (hit && (hit.table || Date.now() - hit.at < ARCHIVE_TTL_MS)) return hit.table;
   const parsed = await fetchJson(`https://raw.githubusercontent.com/${repo}/HEAD/data/model-pricing.json`).then((d) => parseModelPricing(d)).catch(() => null);
-  pricingTables[repo] = parsed ?? null;
-  return pricingTables[repo];
+  pricingTables[repo] = { table: parsed ?? null, at: Date.now() };
+  return pricingTables[repo].table;
 }
 function anWindowLabel(days) {
   if (days == null) return "all-time";

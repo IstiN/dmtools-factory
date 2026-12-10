@@ -1337,19 +1337,21 @@ let anWindowDays: number | null = 30;
 const analyticsArchiveCache: Record<string, ArchiveState> = {};
 
 // per-repo data/model-pricing.json (repo root, default branch — the ONE home
-// the SM tick reads too). Cached per session like the token streams; a 404 /
-// unparsable payload caches null = tokens-only for that repo, never an
-// invented price.
-const pricingTables: Record<string, PricingTable | null> = {};
+// the SM tick reads too). A usable table caches for the session; a NULL
+// (404 / network hiccup / malformed) expires with the same TTL as the
+// archive cache — a transient failure must not pin the repo tokens-only
+// for the whole session, the next analytics open retries it.
+const pricingTables: Record<string, { table: PricingTable | null; at: number }> = {};
 
 async function fetchPricing(repo: string): Promise<PricingTable | null> {
   if (!repo) return null;
-  if (Object.prototype.hasOwnProperty.call(pricingTables, repo)) return pricingTables[repo];
+  const hit = pricingTables[repo];
+  if (hit && (hit.table || Date.now() - hit.at < ARCHIVE_TTL_MS)) return hit.table;
   const parsed = await fetchJson(`https://raw.githubusercontent.com/${repo}/HEAD/data/model-pricing.json`)
     .then((d) => parseModelPricing(d))
     .catch(() => null);
-  pricingTables[repo] = parsed ?? null;
-  return pricingTables[repo];
+  pricingTables[repo] = { table: parsed ?? null, at: Date.now() };
+  return pricingTables[repo].table;
 }
 
 function anWindowLabel(days: number | null): string {
