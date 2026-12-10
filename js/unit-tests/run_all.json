@@ -6,7 +6,8 @@
       "testFiles": [
         "js/unit-tests/test_factoryBoardSteps.js",
         "js/unit-tests/test_factoryFlow.js",
-        "js/unit-tests/test_factoryBoardApp.js"
+        "js/unit-tests/test_factoryBoardApp.js",
+        "js/unit-tests/test_factoryBoardStats.js"
       ]
     }
   }
