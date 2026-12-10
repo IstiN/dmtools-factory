@@ -4,6 +4,20 @@
 
 export type PlanFitMult = { input: number; cacheRead: number; output: number };
 
+export type PlanFitOffpeak = { factor: number; fromH: number; toH: number; estimated: boolean };
+
+export type PlanFitFefo = {
+  k: number | null;
+  infeasible: boolean;
+  breachesAtLowerK: number | null;
+  firstBreachAtLowerTs: string | null;
+  fullActivationTs: string | null;
+  overCapRows: number;
+  maxSingleRow: number;
+  firstBreachTs: string | null;
+  reason?: string;
+};
+
 export type PlanFitTier = {
   vendor: string;
   plan: string;
@@ -27,6 +41,7 @@ export type PlanFitConfig = {
   notes: string[];
   requestsCoefficient: number;
   multipliers: Record<string, PlanFitMult>;
+  offpeak: PlanFitOffpeak | null;
   tiers: PlanFitTier[];
 };
 
@@ -49,6 +64,7 @@ export type PlanFitTierVerdict = PlanFitTier & {
   coverUsd: number;
   breachedWindows: number;
   breachedWeeks: number;
+  fefo: PlanFitFefo;
 };
 
 export type PlanFitPool = {
@@ -68,14 +84,18 @@ export type PlanFitComboPart = {
   vendor: string;
   tier: string;
   k: number;
+  naiveK: number;
+  fefoK: number | null;
+  fitted: 'fefo' | 'naive';
   price: number;
   costUsd: number;
   estimated: boolean;
+  fefo: PlanFitFefo;
 };
 
 export type PlanFitResult = {
   pools: PlanFitPool[];
-  cheapestCombo: { parts: PlanFitComboPart[]; totalUsd: number; anyEstimated: boolean };
+  cheapestCombo: { parts: PlanFitComboPart[]; totalUsd: number; anyEstimated: boolean; levers: { flash: boolean; offpeak: boolean } };
 };
 
 declare const planFit: {
@@ -84,6 +104,7 @@ declare const planFit: {
   vendorOf(model: unknown, tiers: PlanFitTier[]): string | null;
   rowCredits(row: unknown, mult: PlanFitMult | null): number;
   rowRequests(row: unknown, coeff: number): number;
+  rowDemand(row: unknown, vendor: string, cfg: PlanFitConfig, reqCoeff: number, levers: { flash: boolean; offpeak: boolean }): number;
   filterRowsByCutoff(rows: unknown[], cutoffMs: number | null): unknown[];
   spanDays(rows: { at?: string | null }[]): number | null;
   demandEvents(rows: unknown[], valueFn: (row: unknown) => number): PlanFitDemandEvent[];
@@ -93,7 +114,9 @@ declare const planFit: {
   naiveK(stats: PlanFitStats, tier: PlanFitTier): { k: number; binding: string };
   soloBreaches(stats: PlanFitStats, tier: PlanFitTier): { windows: number; weeks: number; byWeek: Record<string, number> };
   solveTier(stats: PlanFitStats, tier: PlanFitTier): PlanFitTierVerdict;
-  planFit(rows: unknown[], cfg: PlanFitConfig, reqCoeff?: number): PlanFitResult;
+  fefoSimulate(events: PlanFitDemandEvent[], tier: PlanFitTier, k: number): { breaches: number; firstBreachTs: number | null; fullActivationTs: number | null };
+  fefoSolve(events: PlanFitDemandEvent[], tier: PlanFitTier, kNaive: number): PlanFitFefo;
+  planFit(rows: unknown[], cfg: PlanFitConfig, reqCoeff?: number, opts?: { promos?: boolean; offpeak?: boolean; flash?: boolean }): PlanFitResult;
 };
 
 export default planFit;

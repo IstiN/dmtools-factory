@@ -99,6 +99,21 @@ suite('factoryPlanFit — committed vendor config sanity (data/vendor-subscripti
     assert.ok(cfg.multipliers['glm-5.3-flash'], 'glm-5.3-flash carries the z.ai credit coefficients');
     near(cfg.multipliers['glm-5.3-flash'].cacheRead, 0.56, 'cacheRead counts at 0.56x (NOT quota-free)');
   });
+
+  test('EST promo lever fields parse (flash half-rate window + off-peak discount)', function () {
+    assert.ok(cfg.multipliers['glm-5.3-flash'].promo, 'flash carries the promo coefficient set');
+    near(cfg.multipliers['glm-5.3-flash'].promo.input, 1.15);
+    near(cfg.multipliers['glm-5.3-flash'].promo.cacheRead, 0.28);
+    assert.equal(cfg.multipliers['glm-5.3-flash'].promoFrom, '2026-11-24');
+    assert.equal(cfg.multipliers['glm-5.3-flash'].promoUntil, '2026-12-24');
+    assert.notOk(cfg.multipliers['glm-5.3'].promo, 'non-promo models carry no coefficient swap');
+    assert.ok(cfg.offpeak, 'off-peak discount block parses');
+    near(cfg.offpeak.factor, 0.5);
+    assert.equal(cfg.offpeak.fromH, 6);
+    assert.equal(cfg.offpeak.toH, 10);
+    assert.ok(cfg.offpeak.estimated, 'off-peak shape is flagged EST');
+    assert.notOk(pf.parseVendorTiers(CFG_RAW).offpeak, 'a config without the block stays promo-off capable (null)');
+  });
 });
 
 suite('factoryPlanFit — parseVendorTiers robustness', function () {
@@ -282,10 +297,152 @@ suite('factoryPlanFit — naive k solver (k*cap >= every peak, NO leg-packing)',
   });
 });
 
+suite('factoryPlanFit — FEFO drain (factory-realistic account consumption)', function () {
+  var H = 3600000;
+  var iso = function (ms) { return new Date(ms).toISOString().slice(0, 16) + 'Z'; };
+  var T = { per5hCap: 100, weeklyCap: null, monthlyCap: null };
+  var TW = { per5hCap: 100, weeklyCap: 150, monthlyCap: null };
+
+  function ev(offsetsVals, t0) {
+    t0 = t0 || Date.UTC(2026, 11, 6, 8); // on-grid 5h start
+    return offsetsVals.map(function (ov) { return { t: t0 + ov[0], v: ov[1] }; });
+  }
+
+  test('drain order: overflow reaches account 2 only when account 1 cannot take it', function () {
+    var events = ev([[0, 60], [1 * H, 60], [2 * H, 60]]);
+    var sim2 = pf.fefoSimulate(events, T, 2);
+    assert.equal(sim2.breaches, 1, 'k=2: FEFO puts row2 on account 2, so row3 fits neither (60+60 each)');
+    assert.equal(sim2.firstBreachTs, events[2].t);
+    var sim3 = pf.fefoSimulate(events, T, 3);
+    assert.equal(sim3.breaches, 0, 'k=3 absorbs the third row on a fresh account');
+    assert.equal(sim3.fullActivationTs, events[2].t, 'account 3 first demand = the third row');
+  });
+
+  test('rolling eviction: a row 5h+eps later re-fits account 1 (k=1 zero-breach)', function () {
+    var events = ev([[0, 60], [5 * H + 1000, 60]]);
+    var sim = pf.fefoSimulate(events, T, 1);
+    assert.equal(sim.breaches, 0, 'the t0 entry is evicted (ts <= t-5h) before the headroom check');
+    assert.equal(sim.fullActivationTs, events[0].t, 'single account, active from the first row');
+  });
+
+  test('weekly reset: the same account serves a new ISO week from zero', function () {
+    var t0 = Date.UTC(2026, 11, 7, 8); // Mon 2026-12-07 -> W50
+    var events = [
+      { t: t0, v: 95 },
+      { t: t0 + 1 * H, v: 50 }, // W50 still: 95+50 > weekly 150? headroom check -> next account
+      { t: Date.UTC(2026, 11, 14, 8), v: 95 }, // Mon W51: same account resets
+      { t: Date.UTC(2026, 11, 14, 8) + 1 * H, v: 50 },
+    ];
+    var sim = pf.fefoSimulate(events, TW, 1);
+    assert.equal(sim.breaches, 2, 'k=1: each week holds 95 then breaches on the 50 (95+50>150)');
+    var sim2 = pf.fefoSimulate(events, TW, 2);
+    assert.equal(sim2.breaches, 0, 'k=2 absorbs the intra-week overflow; the reset reuses account 1 next week');
+    assert.equal(sim2.fullActivationTs, events[1].t, 'account 2 activated in week 1, not again');
+  });
+
+  test('FEFO k can exceed the naive k (routing friction beats the global-peak bound)', function () {
+    var events = ev([[0, 60], [1 * H, 60], [2 * H, 60]]);
+    var stats = pf.demandStats(events);
+    var naive = pf.naiveK(stats, T);
+    assert.equal(naive.k, 2, 'sliding peak 180 / cap 100');
+    var solved = pf.fefoSolve(events, T, naive.k);
+    assert.equal(solved.k, 3, '60|60+60|60: at k=2 the third row fits neither account (60+60 each)');
+    assert.equal(solved.infeasible, false);
+    assert.equal(solved.breachesAtLowerK, 1, 'at k=2: exactly one breach');
+    assert.equal(solved.firstBreachAtLowerTs, iso(events[2].t));
+    assert.equal(solved.fullActivationTs, iso(events[2].t), 'the k-th account is created lazily — first demand = row 3');
+  });
+
+  test('a single row above the cap is infeasible at EVERY k (legs cannot be split)', function () {
+    var solved = pf.fefoSolve(ev([[0, 150]]), T, 1);
+    assert.equal(solved.k, null);
+    assert.equal(solved.infeasible, true);
+    assert.equal(solved.overCapRows, 1);
+    assert.equal(solved.maxSingleRow, 150);
+    assert.equal(solved.firstBreachTs, new Date(Date.UTC(2026, 11, 6, 8)).toISOString().slice(0, 16) + 'Z');
+  });
+
+  test('minimal-k search walks upward from the naive k (a valid lower bound)', function () {
+    // naive k=2 (sliding 120 / cap 100); FEFO also 2 -> search finds it in one step
+    var events = ev([[0, 60], [1 * H, 60]]);
+    var naive = pf.naiveK(pf.demandStats(events), T);
+    assert.equal(naive.k, 2);
+    var solved = pf.fefoSolve(events, T, naive.k);
+    assert.equal(solved.k, 2);
+    assert.equal(solved.breachesAtLowerK, 1, 'the k-1 probe (k=1) breaches once — WHY two accounts');
+    assert.equal(solved.firstBreachAtLowerTs, iso(events[1].t));
+  });
+
+  test('no published caps -> every demand fits (k=1, unverifiable inherits the naive verdict)', function () {
+    var solved = pf.fefoSolve(ev([[0, 5000]]), { per5hCap: null, weeklyCap: null, monthlyCap: null }, 1);
+    assert.equal(solved.k, 1);
+    assert.equal(solved.infeasible, false);
+  });
+});
+
+suite('factoryPlanFit — EST promo lever (rowDemand with promos)', function () {
+  var H = 3600000;
+  var CFGP = pf.parseVendorTiers(Object.assign({}, CFG_RAW, {
+    offpeak_discount: { factor: 0.5, peak_days: 'Mon-Fri', peak_hours_utc: '06:00-10:00', estimated: true },
+  }));
+  CFGP.multipliers['glm-5.3-flash'].promo = { input: 1.15, cacheRead: 0.28, output: 4 };
+  CFGP.multipliers['glm-5.3-flash'].promoFrom = '2026-11-24';
+  CFGP.multipliers['glm-5.3-flash'].promoUntil = '2026-12-24';
+
+  function flashRow(iso, cacheRead) {
+    return { model: 'glm-5.3-flash', at: iso, prompt: 0, completion: 0, cacheRead: cacheRead };
+  }
+
+  test('off-peak rows count at half credits; peak hours count full', function () {
+    var promoOffpeak = flashRow('2026-12-06T12:00:00Z', 10000); // Sunday 12:00 UTC: promo window + off-peak
+    near(pf.rowDemand(promoOffpeak, 'z.ai', CFGP, 1, true), (10000 * 0.28 * 0.5) / 10000, 'promo coefficients AND off-peak x0.5 stack');
+    var plainOffpeak = flashRow('2027-01-03T12:00:00Z', 10000); // Sunday, promo expired: off-peak only
+    near(pf.rowDemand(plainOffpeak, 'z.ai', CFGP, 1, true), (10000 * 0.56 * 0.5) / 10000, 'off-peak x0.5 on standard coefficients');
+    var peak = flashRow('2027-01-05T07:00:00Z', 10000);         // Tuesday 07:00 UTC = peak hours
+    near(pf.rowDemand(peak, 'z.ai', CFGP, 1, true), (10000 * 0.56) / 10000, 'peak: no discount');
+    near(pf.rowDemand(peak, 'z.ai', CFGP, 1, false), (10000 * 0.56) / 10000, 'promos OFF: identical');
+    near(pf.rowDemand(peak, 'z.ai', CFGP, 1, false), (10000 * 0.56) / 10000, 'promos OFF ignores off-peak');
+  });
+
+  test('flash half-rate coefficients swap only inside the documented date window', function () {
+    var inWindow = flashRow('2026-12-01T07:00:00Z', 10000);  // Mon 07:00 peak, inside promo
+    var after = flashRow('2026-12-25T07:00:00Z', 10000);     // past promo_until: standard
+    var before = flashRow('2026-11-23T07:00:00Z', 10000);    // before promo_from: standard
+    near(pf.rowDemand(inWindow, 'z.ai', CFGP, 1, true), (10000 * 0.28) / 10000, '0.28 promo cacheRead');
+    near(pf.rowDemand(after, 'z.ai', CFGP, 1, true), (10000 * 0.56) / 10000);
+    near(pf.rowDemand(before, 'z.ai', CFGP, 1, true), (10000 * 0.56) / 10000);
+  });
+
+  test('promos never touch the requests-unit vendor (no invented kimi discounts)', function () {
+    var row = { model: 'kimi-for-coding', at: '2026-12-06T12:00:00Z', requests: 40 };
+    assert.equal(pf.rowDemand(row, 'moonshot', CFGP, 1, true), 40);
+    assert.equal(pf.rowDemand(row, 'moonshot', CFGP, 1, false), 40);
+  });
+
+  test('planFit promos option re-computes naive + FEFO on the adjusted demand', function () {
+    var CFGP2 = pf.parseVendorTiers(Object.assign({}, CFG_RAW, {
+      offpeak_discount: { factor: 0.5, peak_days: 'Mon-Fri', peak_hours_utc: '06:00-10:00', estimated: true },
+    })); // fresh parse — the earlier tests mutate CFGP with a promo swap
+    var t0 = Date.UTC(2026, 11, 6, 8); // Sunday = off-peak
+    var rows = [
+      { model: 'glm-5.3-flash', at: new Date(t0).toISOString(), prompt: 0, completion: 0, cacheRead: 20000000, requests: 0 }, // 1120 cr full / 560 off-peak
+      { model: 'glm-5.3-flash', at: new Date(t0 + H).toISOString(), prompt: 0, completion: 0, cacheRead: 20000000, requests: 0 },
+      { model: 'kimi-for-coding', at: new Date(t0 + H).toISOString(), prompt: 0, completion: 0, cacheRead: 0, requests: 350 },
+    ];
+    var off = pf.planFit(rows, CFGP2, undefined, { promos: false });
+    var on = pf.planFit(rows, CFGP2, undefined, { promos: true });
+    near(off.pools[0].slidingPeak5h, 2240, '2x1120 standard credits');
+    near(on.pools[0].slidingPeak5h, 1120, 'off-peak Sunday: half credits');
+    assert.equal(off.pools[0].tiers[0].k, 2, 'Lite naive k at standard: max(ceil(2240/2000), ceil(2240/10000))');
+    assert.equal(on.pools[0].tiers[0].k, 1, 'Lite naive k=1 with promos (1120 fits both caps)');
+    assert.equal(on.pools[1].slidingPeak5h, 350, 'kimi untouched by the promo lever');
+  });
+});
+
 suite('factoryPlanFit — planFit end-to-end (disjoint vendor pools, cheapest combo)', function () {
-  // 5h window (t0..t0+5h) carrying: 10000 cr of glm demand (within one window),
-  // a 350-request Kimi burst, and one uncovered claude row.
-  var t0 = Date.UTC(2026, 11, 6, 10);
+  // 5h window (t0..t0+5h) carrying: a 560 + 17,000 credit glm burst, a
+  // 350-request Kimi burst, and one uncovered claude row.
+  var t0 = Date.UTC(2026, 11, 6, 8);
   var rows = [
     { model: 'glm-5.3-flash', at: new Date(t0).toISOString(), prompt: 0, completion: 0, cacheRead: 100000000, requests: 3 },
     { model: 'glm-5.3', at: new Date(t0 + 3600000).toISOString(), prompt: 0, completion: 0, cacheRead: 100000000, requests: 3 },
@@ -305,24 +462,50 @@ suite('factoryPlanFit — planFit end-to-end (disjoint vendor pools, cheapest co
     assert.equal(m.slidingPeak5h, 360, 'kimi 5h peak = 350+10 requests (coeff 1)');
   });
 
-  test('cheapest combo picks the min k*price tier per vendor and sums across pools', function () {
+  test('cheapest combo prefers FEFO-resolvable tiers; naive fallback only when no tier drains', function () {
     var fit = pf.planFit(rows, CFG);
     var z = fit.pools[0], m = fit.pools[1];
-    // z.ai: peak 22600 credits in one window -> Lite k=12 (ceil(22600/2000)),
-    // Pro k=2 (ceil(22600/12000)), Max k=1 solo; week = 22600 clears Pro/Max weekly caps
-    var kLite = z.tiers[0].k;
-    assert.equal(kLite, 12, 'ceil(22600/2000)');
+    // naive (lower bounds): Lite k=12 (ceil(22600/200), weekly clears), Pro k=2, Max k=1
+    assert.equal(z.tiers[0].k, 12);
     assert.equal(z.tiers[0].binding, '5h sliding peak');
     assert.equal(z.tiers[1].k, 2);
     near(z.tiers[2].coverUsd, 168, 'Max k=1');
-    // moonshot: peak 360 -> k=2 on every tier (cap est 300); cheapest = 2x Plus = 38
+    // FEFO: the 17,000-credit glm-5.3 row exceeds Lite (200) and Pro (12000)
+    // caps -> those tiers are infeasible (legs cannot be split); Max (28000)
+    // drains both rows in ONE account (560+17000 <= 28000) -> FEFO k=1
+    assert.equal(z.tiers[0].fefo.infeasible, true);
+    assert.equal(z.tiers[1].fefo.infeasible, true);
+    assert.equal(z.tiers[2].fefo.k, 1);
+    // moonshot: the 350-request row exceeds the est 300 cap -> naive fallback
+    assert.equal(m.tiers[0].fefo.infeasible, true);
     assert.equal(m.tiers[0].k, 2);
-    assert.ok(m.tiers[0].capsEstimated, 'Kimi verdicts keep the estimated flag');
-    assert.deepEqual(fit.cheapestCombo.parts.map(function (p) { return p.vendor + ':' + p.tier + ':k' + p.k; }),
-      ['z.ai:GLM Coding Plan Pro:k2', 'moonshot:Kimi Code Plus:k2'],
-      'z.ai Pro 2x80=160 < Lite 12x18=216 < Max 168; Kimi Plus 2x19=38');
-    near(fit.cheapestCombo.totalUsd, 160 + 38);
+    // combo prefers the FEFO-resolvable Max ($168) over the cheaper naive
+    // Pro bound ($160) — a bound the drain cannot actually meet
+    assert.deepEqual(fit.cheapestCombo.parts.map(function (p) { return p.vendor + ':' + p.tier + ':k' + p.k + ':' + p.fitted; }),
+      ['z.ai:GLM Coding Plan Max:k1:fefo', 'moonshot:Kimi Code Plus:k2:naive']);
+    near(fit.cheapestCombo.totalUsd, 168 + 38);
     assert.ok(fit.cheapestCombo.anyEstimated, 'any Kimi part estimated -> combo flagged');
+  });
+
+  test('fully drainable demand: FEFO k equals naive k and combo is FEFO-cover', function () {
+    var t0 = Date.UTC(2026, 11, 6, 8);
+    var small = [
+      { model: 'glm-5.3-flash', at: new Date(t0).toISOString(), prompt: 0, completion: 0, cacheRead: 3000000, requests: 0 }, // 168 cr
+      { model: 'glm-5.3-flash', at: new Date(t0 + 3600000).toISOString(), prompt: 0, completion: 0, cacheRead: 1000000, requests: 0 }, // 56 cr
+      { model: 'kimi-for-coding', at: new Date(t0 + 3600000).toISOString(), prompt: 0, completion: 0, cacheRead: 0, requests: 120 },
+    ];
+    var fit = pf.planFit(small, CFG);
+    var z = fit.pools[0];
+    near(z.slidingPeak5h, 224, '168 + 56 inside one 5h window: solo fits on every tier');
+    assert.equal(z.tiers[2].fefo.k, 1, 'Max drains both rows in one account');
+    assert.equal(z.tiers[2].fefo.fullActivationTs != null, true);
+    // kimi 120 <= est 300: FEFO resolvable at k=1
+    var m = fit.pools[1];
+    assert.equal(m.tiers[0].fefo.k, 1);
+    assert.deepEqual(fit.cheapestCombo.parts.map(function (p) { return p.tier + ':k' + p.k + ':' + p.fitted; }),
+      ['GLM Coding Plan Lite:k1:fefo', 'Kimi Code Plus:k1:fefo'],
+      'Lite $18 beats Pro $80 and Max $168; Kimi Plus $19');
+    near(fit.cheapestCombo.totalUsd, 18 + 19);
   });
 
   test('request coefficient scales the Kimi pool, not the z.ai pool', function () {
@@ -389,6 +572,8 @@ suite('factoryPlanFit — module surface (browser global + test double-load)', f
     assert.contains(bundle, 'renderSubFit');
     assert.contains(bundle, 'EXPERIMENTAL', 'the view self-labels as experimental');
     assert.contains(bundle, 'vendorTiersCache', 'config cache follows the fetchPricing TTL pattern (null expires, usable config sticks)');
+    assert.contains(bundle, 'is-cheaper', 'the cheaper-than-paygo highlight state exists');
+    assert.contains(bundle, 'cheaper than pay-go', 'the quiet tag renders on the highlighted TCO line');
     // the expander markup itself lives in the two proto-board pages
     ['index.html', 'proto.html'].forEach(function (page) {
       var src = file_read({ path: page });

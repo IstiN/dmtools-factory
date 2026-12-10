@@ -2,7 +2,7 @@
   --canvas: #060606; --surface: #161616; --surface-alt: #1C1C1C;
   --text: #FFFFFF; --muted: #E4E4E4; --faint: #8A8A8A;
   --hairline: #2A2A2A; --hairline-strong: #3A3A3A;
-  --sea: #00F6FF; --mint: #00FFF0; --lilac: #B896FF; --sky: #7BA8FF;
+  --sea: #00F6FF; --mint: #00FFF0; --lilac: #B896FF; --sky: #7BA8FF; --ok: #7FD6A0;
   --grad: linear-gradient(96deg, var(--mint) 0%, var(--sea) 46%, var(--lilac) 100%);
   --node-ai-fill: #17121F; --node-ai-line: #B896FF; --node-ai-text: #CDB4FF;
   --node-sys-fill: #0B191D; --node-sys-line: #00F6FF; --node-sys-text: #86EEF8;
@@ -419,5 +419,27 @@ html, body { margin: 0; background: var(--canvas); color: var(--text); }
 .anSubFit__table th { color: var(--faint); font-weight: 600; font-size: 9.5px; letter-spacing: 0.1em; text-transform: uppercase; }
 .anSubFit__table td:first-child { color: #fff; white-space: nowrap; }
 .anSubFit__tco { margin: 0; font-family: var(--mono); font-size: 10.5px; line-height: 1.55; color: var(--sea); }
+.anSubFit__toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 26px; }
+/* Toggle switches (real checkbox underneath — keyboard + label click both
+   work); ON = --sea fill, OFF = muted track; subtle --ease slide. */
+.anSubFit__toggle { position: relative; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-family: var(--mono); font-size: 12px; line-height: 1.4; color: var(--muted); }
+.anSubFit__toggle:hover .anSubFit__track { border-color: var(--faint); }
+.anSubFit__switch { position: absolute; opacity: 0; width: 46px; height: 24px; margin: 0; cursor: pointer; }
+.anSubFit__track { position: relative; flex: none; width: 44px; height: 24px; border-radius: 999px; background: var(--hairline-strong); border: 1px solid var(--hairline-strong); transition: background 0.18s var(--ease), border-color 0.18s var(--ease); }
+.anSubFit__knob { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: var(--muted); transition: transform 0.18s var(--ease), background 0.18s var(--ease); }
+.anSubFit__switch:checked + .anSubFit__track { background: rgba(0, 246, 255, 0.22); border-color: var(--sea); }
+.anSubFit__switch:checked + .anSubFit__track .anSubFit__knob { transform: translateX(20px); background: var(--sea); }
+.anSubFit__switch:focus-visible + .anSubFit__track { outline: 1px solid var(--sea); outline-offset: 2px; }
+.anSubFit__toggleTxt { border-bottom: 1px dashed var(--hairline-strong); }
+.anSubFit__best { border: 1px solid var(--hairline-strong); border-radius: 8px; padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
+.anSubFit__bestHead { margin: 0; font-family: var(--mono); font-size: 12px; font-weight: 600; color: #fff; }
+.anSubFit__steps, .anSubFit__why { margin: 0; font-family: var(--mono); font-size: 10.5px; line-height: 1.5; color: var(--muted); }
+.anSubFit__steps { color: var(--sea); }
+.anSubFit__all > summary { cursor: pointer; font-family: var(--mono); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); }
+.anSubFit__all > summary:hover { color: var(--muted); }
+.anSubFit__all[open] > summary { margin-bottom: 8px; }
 
 
+
+.anSubFit__tco.is-cheaper { color: var(--ok); border-left: 2px solid var(--ok); padding-left: 10px; background: color-mix(in srgb, var(--ok) 7%, transparent); border-radius: 0 6px 6px 0; }
+.anSubFit__tag { display: inline-block; margin-left: 8px; padding: 1px 8px; border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent); border-radius: 999px; font-size: 9.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ok); white-space: nowrap; }
