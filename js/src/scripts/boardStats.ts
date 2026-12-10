@@ -91,6 +91,68 @@ export function sumTokensMap(map: Record<string, TokenRow[]> | null): TokenTotal
   return sumTokenRows(rows);
 }
 
+/* ---------------- model pricing (pay-as-you-go $) ---------------- */
+/* Mirrors the engine's pricing reader (dmtools-agents js/factoryState.js)
+ * so the analytics modal's $ matches the tick's Σ$ math exactly:
+ *   cost = input/1e6*prompt + output/1e6*completion + cacheRead/1e6*cacheRead
+ * Absent/malformed table → null → tokens-only for that repo, never a fake
+ * price (pricing is decorative, never fatal). */
+
+export type ModelRates = { input: number; output: number; cacheRead: number };
+export type PricingTable = { rates: Record<string, ModelRates>; defaultRates: ModelRates | null };
+
+/** One pricing entry → {input, output, cacheRead} (USD/Mtok), or null when
+ * the entry can't price anything (missing/negative input|output). cacheRead
+ * is optional (defaults 0); a bad cacheRead falls back to 0 instead of
+ * poisoning the entry. Numeric strings coerce — hand-edited files. */
+export function parsePricingEntry(e: unknown): ModelRates | null {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+  const input = +(e as { input?: unknown }).input;
+  const output = +(e as { output?: unknown }).output;
+  if (!Number.isFinite(input) || !Number.isFinite(output) || input < 0 || output < 0) return null;
+  const cacheRaw = (e as { cacheRead?: unknown }).cacheRead;
+  const cacheRead = cacheRaw == null ? 0 : +cacheRaw;
+  return { input, output, cacheRead: Number.isFinite(cacheRead) && cacheRead >= 0 ? cacheRead : 0 };
+}
+
+/** Validate a pricing payload. Top-level garbage → null; INVALID entries are
+ * skipped, valid ones survive (one typo must not blank the table); NO usable
+ * rate anywhere → null (never publish a Σ$ that cannot move). `rates` is
+ * prototype-less: model ids come from report input. */
+export function parseModelPricing(parsed: unknown): PricingTable | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const rates: Record<string, ModelRates> = Object.create(null);
+  let n = 0;
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (k === 'default') continue;
+    const e = parsePricingEntry(v);
+    if (e) { rates[k] = e; n += 1; }
+  }
+  const defaultRates = parsePricingEntry((parsed as Record<string, unknown>)['default']);
+  if (!n && !defaultRates) return null;
+  return { rates, defaultRates };
+}
+
+/** Rates for one row's model: explicit table hit → configured default → null
+ * (an absent model is unpriced by definition — tokens still count). */
+export function ratesFor(pricing: PricingTable | null, model: unknown): ModelRates | null {
+  if (!pricing || model == null || model === '') return null;
+  const r = pricing.rates[String(model)];
+  return r || pricing.defaultRates || null;
+}
+
+/** The cost rule per token row, rounded to 1e-6 USD — float noise never
+ * reaches the board. null when rates are missing (never a fake 0). */
+export function rowCostUsd(row: TokenRow, rates: ModelRates): number | null {
+  if (!row || !rates) return null;
+  const cacheRaw = row.cacheRead == null ? (row as { cache_read?: unknown }).cache_read : row.cacheRead;
+  const cacheRead = typeof cacheRaw === 'number' ? cacheRaw : typeof cacheRaw === 'string' && cacheRaw !== '' && !Number.isNaN(+cacheRaw) ? +cacheRaw : 0;
+  const cost = rates.input / 1e6 * (+row.prompt || 0) +
+    rates.output / 1e6 * (+row.completion || 0) +
+    (rates.cacheRead || 0) / 1e6 * (+cacheRead || 0);
+  return Math.round(cost * 1e6) / 1e6;
+}
+
 /** total_count from a GitHub search response, or null on any miss. */
 export function searchCount(json: unknown): number | null {
   if (!json || typeof json !== 'object') return null;
@@ -638,6 +700,8 @@ export type LegTokenBreak = {
   read: number;
   write: number;
   total: number;
+  /** Σ$ for the leg's priced rows; null = no usable pricing for this repo. */
+  costUsd: number | null;
 };
 
 export type RepoOverviewStats = {
@@ -655,6 +719,11 @@ export type RepoOverviewStats = {
   minLeadMs: number | null;
   maxLeadMs: number | null;
   dailyMerges: { date: string; n: number }[];
+  /** Σ$ pay-as-you-go over the priced rows IN WINDOW (engine rowCost math);
+   * null = the repo has no usable pricing table → tokens-only. */
+  costUsd: number | null;
+  /** Rows priced in window (≤ tokens.legs — unpriced models keep counting tokens). */
+  pricedLegs: number;
 };
 
 export function percentileMs(values: number[], p: number): number {
@@ -664,13 +733,16 @@ export function percentileMs(values: number[], p: number): number {
   return s[idx];
 }
 
-/** Compute comprehensive token & actual PR lead-time statistics for one repository (optionally scoped to `windowDays`; `null` = all time). */
+/** Compute comprehensive token & actual PR lead-time statistics for one repository (optionally scoped to `windowDays`; `null` = all time).
+ * `pricing` (a parsed data/model-pricing.json, optional) prices each row with
+ * the engine's rowCost math — absent table = tokens-only overview. */
 export function computeRepoOverview(
   tokensMap: Record<string, TokenRow[]> | null,
   archiveItems: ArchiveRow[] | null,
   snapshotMergedCards: StatCard[],
   nowMs: number,
   windowDays: number | null = 30,
+  pricing: PricingTable | null = null,
 ): RepoOverviewStats {
   const cutoffMs = windowDays != null && windowDays > 0 ? nowMs - windowDays * 86400000 : null;
   const inWin = (iso: string | null | undefined): boolean => {
@@ -694,12 +766,14 @@ export function computeRepoOverview(
   const totalTokens = tokens ? tokens.read + tokens.write + tokens.unsplit : 0;
 
   const legBuckets: Record<'dev' | 'review' | 'rework' | 'other', LegTokenBreak> = {
-    dev: { leg: 'dev', legs: 0, read: 0, write: 0, total: 0 },
-    review: { leg: 'review', legs: 0, read: 0, write: 0, total: 0 },
-    rework: { leg: 'rework', legs: 0, read: 0, write: 0, total: 0 },
-    other: { leg: 'other', legs: 0, read: 0, write: 0, total: 0 },
+    dev: { leg: 'dev', legs: 0, read: 0, write: 0, total: 0, costUsd: null },
+    review: { leg: 'review', legs: 0, read: 0, write: 0, total: 0, costUsd: null },
+    rework: { leg: 'rework', legs: 0, read: 0, write: 0, total: 0, costUsd: null },
+    other: { leg: 'other', legs: 0, read: 0, write: 0, total: 0, costUsd: null },
   };
   const perKeyTotals: number[] = [];
+  let costUsd = 0;
+  let pricedLegs = 0;
 
   if (filteredMap) {
     for (const [, rows] of Object.entries(filteredMap)) {
@@ -714,6 +788,14 @@ export function computeRepoOverview(
         legBuckets[k].write += sub.write;
         legBuckets[k].total += rowSum;
         keySum += rowSum;
+        // pay-as-you-go $: explicit model rate → default rate → unpriced
+        // (tokens still count; the leg $ lands only on priced rows)
+        const rc = rowCostUsd(r, ratesFor(pricing, r.model));
+        if (rc != null) {
+          costUsd += rc;
+          pricedLegs += 1;
+          legBuckets[k].costUsd = (legBuckets[k].costUsd ?? 0) + rc;
+        }
       }
       if (keySum > 0) perKeyTotals.push(keySum);
     }
@@ -784,5 +866,7 @@ export function computeRepoOverview(
     minLeadMs: leads.length ? Math.min(...leads) : null,
     maxLeadMs: leads.length ? Math.max(...leads) : null,
     dailyMerges,
+    costUsd: pricedLegs ? costUsd : null,
+    pricedLegs,
   };
 }

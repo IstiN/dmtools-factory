@@ -96,6 +96,43 @@ function sumTokensMap(map) {
   const rows = Object.values(map).flatMap((r) => Array.isArray(r) ? r : []);
   return sumTokenRows(rows);
 }
+function parsePricingEntry(e) {
+  if (!e || typeof e !== "object" || Array.isArray(e)) return null;
+  const input = +e.input;
+  const output = +e.output;
+  if (!Number.isFinite(input) || !Number.isFinite(output) || input < 0 || output < 0) return null;
+  const cacheRaw = e.cacheRead;
+  const cacheRead = cacheRaw == null ? 0 : +cacheRaw;
+  return { input, output, cacheRead: Number.isFinite(cacheRead) && cacheRead >= 0 ? cacheRead : 0 };
+}
+function parseModelPricing(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rates = /* @__PURE__ */ Object.create(null);
+  let n = 0;
+  for (const [k, v] of Object.entries(parsed)) {
+    if (k === "default") continue;
+    const e = parsePricingEntry(v);
+    if (e) {
+      rates[k] = e;
+      n += 1;
+    }
+  }
+  const defaultRates = parsePricingEntry(parsed["default"]);
+  if (!n && !defaultRates) return null;
+  return { rates, defaultRates };
+}
+function ratesFor(pricing, model) {
+  if (!pricing || model == null || model === "") return null;
+  const r = pricing.rates[String(model)];
+  return r || pricing.defaultRates || null;
+}
+function rowCostUsd(row, rates) {
+  if (!row || !rates) return null;
+  const cacheRaw = row.cacheRead == null ? row.cache_read : row.cacheRead;
+  const cacheRead = typeof cacheRaw === "number" ? cacheRaw : typeof cacheRaw === "string" && cacheRaw !== "" && !Number.isNaN(+cacheRaw) ? +cacheRaw : 0;
+  const cost = rates.input / 1e6 * (+row.prompt || 0) + rates.output / 1e6 * (+row.completion || 0) + (rates.cacheRead || 0) / 1e6 * (+cacheRead || 0);
+  return Math.round(cost * 1e6) / 1e6;
+}
 function searchCount(json) {
   if (!json || typeof json !== "object") return null;
   const n = json.total_count;
@@ -468,7 +505,7 @@ function percentileMs(values, p) {
   const idx = Math.min(s.length - 1, Math.max(0, Math.ceil(p / 100 * s.length) - 1));
   return s[idx];
 }
-function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs, windowDays = 30) {
+function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs, windowDays = 30, pricing = null) {
   const cutoffMs = windowDays != null && windowDays > 0 ? nowMs - windowDays * 864e5 : null;
   const inWin = (iso) => {
     if (cutoffMs == null) return true;
@@ -488,12 +525,14 @@ function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs
   const tokens = sumTokensMap(filteredMap);
   const totalTokens = tokens ? tokens.read + tokens.write + tokens.unsplit : 0;
   const legBuckets = {
-    dev: { leg: "dev", legs: 0, read: 0, write: 0, total: 0 },
-    review: { leg: "review", legs: 0, read: 0, write: 0, total: 0 },
-    rework: { leg: "rework", legs: 0, read: 0, write: 0, total: 0 },
-    other: { leg: "other", legs: 0, read: 0, write: 0, total: 0 }
+    dev: { leg: "dev", legs: 0, read: 0, write: 0, total: 0, costUsd: null },
+    review: { leg: "review", legs: 0, read: 0, write: 0, total: 0, costUsd: null },
+    rework: { leg: "rework", legs: 0, read: 0, write: 0, total: 0, costUsd: null },
+    other: { leg: "other", legs: 0, read: 0, write: 0, total: 0, costUsd: null }
   };
   const perKeyTotals = [];
+  let costUsd = 0;
+  let pricedLegs = 0;
   if (filteredMap) {
     for (const [, rows] of Object.entries(filteredMap)) {
       if (!Array.isArray(rows) || !rows.length) continue;
@@ -507,6 +546,12 @@ function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs
         legBuckets[k].write += sub.write;
         legBuckets[k].total += rowSum;
         keySum += rowSum;
+        const rc = rowCostUsd(r, ratesFor(pricing, r.model));
+        if (rc != null) {
+          costUsd += rc;
+          pricedLegs += 1;
+          legBuckets[k].costUsd = (legBuckets[k].costUsd ?? 0) + rc;
+        }
       }
       if (keySum > 0) perKeyTotals.push(keySum);
     }
@@ -563,7 +608,9 @@ function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs
     p90LeadMs: leads.length ? percentileMs(leads, 90) : null,
     minLeadMs: leads.length ? Math.min(...leads) : null,
     maxLeadMs: leads.length ? Math.max(...leads) : null,
-    dailyMerges
+    dailyMerges,
+    costUsd: pricedLegs ? costUsd : null,
+    pricedLegs
   };
 }
 
@@ -641,6 +688,11 @@ function fmtTokens(n) {
   if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
   if (n >= 1e3) return Math.round(n / 1e3) + "k";
   return String(n);
+}
+function fmtUsd(n) {
+  if (!Number.isFinite(n)) return "\u2014";
+  if (n > 0 && n < 0.01) return "$" + n.toFixed(4);
+  return "$" + n.toFixed(2);
 }
 var tokenTotalsEl = document.getElementById("token-totals");
 function renderTokenTotals() {
@@ -1785,6 +1837,14 @@ var anBtn = document.getElementById("analytics-btn");
 var anSeq = 0;
 var anWindowDays = 30;
 var analyticsArchiveCache = {};
+var pricingTables = {};
+async function fetchPricing(repo) {
+  if (!repo) return null;
+  if (Object.prototype.hasOwnProperty.call(pricingTables, repo)) return pricingTables[repo];
+  const parsed = await fetchJson(`https://raw.githubusercontent.com/${repo}/HEAD/data/model-pricing.json`).then((d) => parseModelPricing(d)).catch(() => null);
+  pricingTables[repo] = parsed ?? null;
+  return pricingTables[repo];
+}
 function anWindowLabel(days) {
   if (days == null) return "all-time";
   if (days === 1) return "24h";
@@ -1814,8 +1874,9 @@ async function fetchFactoryBundle(idx, nowMs, windowDays = anWindowDays) {
     analyticsArchiveCache[cacheKey] = arch;
   }
   const mergedCards = snap?.lanes?.merged_recent ?? [];
-  const overview = computeRepoOverview(tMap, arch?.items ?? null, mergedCards, nowMs, windowDays);
-  return { factory: f, snap, tokensMap: tMap, archive: arch, overview };
+  const pricing = await fetchPricing(repo);
+  const overview = computeRepoOverview(tMap, arch?.items ?? null, mergedCards, nowMs, windowDays, pricing);
+  return { factory: f, snap, tokensMap: tMap, archive: arch, overview, pricing };
 }
 function anChip(k, v, tip) {
   const chip = document.createElement("div");
@@ -1870,7 +1931,7 @@ async function openAnalytics() {
   const leadLabel = document.getElementById("an-lead-label");
   const reposLabel = document.getElementById("an-repos-label");
   const winLabel = anWindowLabel(anWindowDays);
-  if (tokLabel) tokLabel.textContent = "Token spend & leg breakdown \xB7 by repository (" + winLabel + ")";
+  if (tokLabel) tokLabel.textContent = "Token spend & leg breakdown \xB7 pay-as-you-go $ \xB7 by repository (" + winLabel + ")";
   if (leadLabel) leadLabel.textContent = "PR lead time (median \xB7 average \xB7 P90 \xB7 range) \xB7 " + winLabel;
   if (reposLabel) reposLabel.textContent = "Repository cards \xB7 throughput, sparkline & per-leg tokens (" + winLabel + ")";
   summaryEl.textContent = "Loading token streams and " + winLabel + " merged PR history across " + factories.length + " repositories\u2026";
@@ -1886,11 +1947,19 @@ async function openAnalytics() {
   const grandWrite = bundles.reduce((s, b) => s + (b.overview.tokens?.write ?? 0), 0);
   const grandLegs = bundles.reduce((s, b) => s + (b.overview.tokens?.legs ?? 0), 0);
   const grandMerged = bundles.reduce((s, b) => s + b.overview.merged30d, 0);
+  const costBundles = bundles.filter((b) => b.overview.costUsd != null);
+  const grandCostUsd = costBundles.length ? costBundles.reduce((s, b) => s + (b.overview.costUsd ?? 0), 0) : null;
+  const grandPricedLegs = costBundles.reduce((s, b) => s + b.overview.pricedLegs, 0);
   const allMedians = bundles.map((b) => b.overview.medianLeadMs).filter((v) => v != null && v > 0);
   const overallMedLead = allMedians.length ? medianMs(allMedians) : null;
-  summaryEl.textContent = factories.length + " repositories \xB7 " + fmtTokens(grandTotalTokens) + " total tokens across " + grandLegs + " agent legs \xB7 " + grandMerged + " PRs merged (" + winLabel + ")";
+  summaryEl.textContent = factories.length + " repositories \xB7 " + fmtTokens(grandTotalTokens) + " total tokens across " + grandLegs + " agent legs \xB7 " + grandMerged + " PRs merged (" + winLabel + ")" + (grandCostUsd != null ? " \xB7 \u03A3" + fmtUsd(grandCostUsd) + " pay-as-you-go" : "");
   globalBox.appendChild(anChip("total tokens (" + winLabel + ")", fmtTokens(grandTotalTokens), "Read + Write across published agents-tokens.json streams in window"));
   globalBox.appendChild(anChip("read / write", "R " + fmtTokens(grandRead) + " \xB7 W " + fmtTokens(grandWrite), "Read = prompt + cacheRead, Write = completion"));
+  globalBox.appendChild(anChip(
+    "\u03A3$ pay-as-you-go (" + winLabel + ")",
+    grandCostUsd != null ? fmtUsd(grandCostUsd) : "\u2014",
+    "list prices \xD7 tokens \xB7 cacheRead priced per model-pricing.json" + (grandPricedLegs ? " \u2014 " + grandPricedLegs + " priced legs" : "") + "; repos without a pricing table stay tokens-only"
+  ));
   globalBox.appendChild(anChip("agent legs (" + winLabel + ")", String(grandLegs), "Total dev / review / rework leg executions recorded in window"));
   globalBox.appendChild(anChip("merged (" + winLabel + ")", grandMerged + " PRs", "Merged machine PRs in window across all repositories"));
   globalBox.appendChild(anChip("median PR lead", overallMedLead != null ? humanize(overallMedLead) : "\u2014", "Median actual PR lead time (created \u2192 merged)"));
@@ -1912,10 +1981,10 @@ async function openAnalytics() {
     name.appendChild(nameTxt);
     const meta = document.createElement("span");
     meta.className = "anBarRow__meta";
-    meta.textContent = ov.tokens ? "R " + fmtTokens(ov.tokens.read) + " \xB7 W " + fmtTokens(ov.tokens.write) + " \xB7 " + ov.tokens.legs + " legs" + (ov.medianTokensPerPr != null ? " \xB7 med/item " + fmtTokens(Math.round(ov.medianTokensPerPr)) : "") + (ov.avgTokensPerPr != null ? " \xB7 avg/item " + fmtTokens(Math.round(ov.avgTokensPerPr)) : "") : "No token stream published yet";
+    meta.textContent = ov.tokens ? "R " + fmtTokens(ov.tokens.read) + " \xB7 W " + fmtTokens(ov.tokens.write) + " \xB7 " + ov.tokens.legs + " legs" + (ov.costUsd != null && ov.pricedLegs < ov.tokens.legs ? " \xB7 priced " + ov.pricedLegs + "/" + ov.tokens.legs + " legs" : "") + (ov.medianTokensPerPr != null ? " \xB7 med/item " + fmtTokens(Math.round(ov.medianTokensPerPr)) : "") + (ov.avgTokensPerPr != null ? " \xB7 avg/item " + fmtTokens(Math.round(ov.avgTokensPerPr)) : "") : "No token stream published yet";
     const right = document.createElement("span");
     right.className = "anBarRow__right";
-    right.textContent = ov.totalTokens ? fmtTokens(ov.totalTokens) : "\u2014";
+    right.textContent = ov.totalTokens ? fmtTokens(ov.totalTokens) + (ov.costUsd != null ? " \xB7 " + fmtUsd(ov.costUsd) : "") : "\u2014";
     top.appendChild(name);
     top.appendChild(meta);
     top.appendChild(right);
@@ -1941,7 +2010,7 @@ async function openAnalytics() {
         d.className = "anLegend__dot hue--" + lg.leg;
         const txt = document.createElement("span");
         const pct = ov.totalTokens ? Math.round(lg.total / ov.totalTokens * 100) : 0;
-        txt.textContent = lg.leg + " " + fmtTokens(lg.total) + " (" + pct + "% \xB7 \xD7" + lg.legs + ")";
+        txt.textContent = lg.leg + " " + fmtTokens(lg.total) + (lg.costUsd != null ? " \xB7 " + fmtUsd(lg.costUsd) : "") + " (" + pct + "% \xB7 \xD7" + lg.legs + ")";
         item.appendChild(d);
         item.appendChild(txt);
         legLine.appendChild(item);
@@ -2031,6 +2100,11 @@ async function openAnalytics() {
     const kpis = document.createElement("div");
     kpis.className = "anCard__kpis";
     kpis.appendChild(anKpi("Total Tokens", ov.totalTokens ? fmtTokens(ov.totalTokens) : "\u2014", ov.tokens ? "R " + fmtTokens(ov.tokens.read) + " / W " + fmtTokens(ov.tokens.write) : "no stream"));
+    kpis.appendChild(anKpi(
+      "\u03A3$ Pay-as-you-go",
+      ov.costUsd != null ? fmtUsd(ov.costUsd) : "\u2014",
+      ov.costUsd != null ? (ov.tokens && ov.pricedLegs < ov.tokens.legs ? "priced " + ov.pricedLegs + "/" + ov.tokens.legs + " legs" : "all " + ov.pricedLegs + " legs priced") + " \xB7 list prices \xD7 tokens" : "tokens-only \u2014 no priced legs in window"
+    ));
     kpis.appendChild(anKpi("Tokens / Item", ov.medianTokensPerPr != null ? fmtTokens(Math.round(ov.medianTokensPerPr)) + " med" : "\u2014", ov.avgTokensPerPr != null ? "avg " + fmtTokens(Math.round(ov.avgTokensPerPr)) + " (" + ov.prItemsCount + " items)" : "\u2014"));
     kpis.appendChild(anKpi("PR Lead (Med)", ov.medianLeadMs != null ? humanize(ov.medianLeadMs) : "\u2014", ov.avgLeadMs != null ? "avg " + humanize(ov.avgLeadMs) : "\u2014"));
     kpis.appendChild(anKpi("PR Lead (P90)", ov.p90LeadMs != null ? humanize(ov.p90LeadMs) : "\u2014", ov.minLeadMs != null && ov.maxLeadMs != null ? humanize(ov.minLeadMs) + " .. " + humanize(ov.maxLeadMs) : "\u2014"));

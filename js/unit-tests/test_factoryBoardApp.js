@@ -150,4 +150,14 @@ suite('protoBoard — tokensAsset and issue-anchored PR tokens', function () {
     assert.contains(PROTO_SRC, 'an-time-filter');
     assert.contains(PROTO_SRC, 'function anWindowLabel(');
   });
+
+  test('analytics modal prices rows pay-as-you-go per data/model-pricing.json (engine rowCost math, absent table = tokens-only)', function () {
+    assert.contains(PROTO_SRC, 'function parseModelPricing(parsed)');
+    assert.contains(PROTO_SRC, 'function ratesFor(pricing');
+    assert.contains(PROTO_SRC, 'function rowCostUsd(row, rates)');
+    assert.contains(PROTO_SRC, 'Math.round(cost * 1e6) / 1e6');
+    assert.contains(PROTO_SRC, 'async function fetchPricing(repo)');
+    assert.contains(PROTO_SRC, 'data/model-pricing.json');
+    assert.contains(PROTO_SRC, 'pay-as-you-go (');
+  });
 });
