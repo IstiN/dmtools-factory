@@ -17,11 +17,21 @@
   "model_quota_multipliers": {
     "glm-5.3-flash": {"input": 2.3, "cacheRead": 0.56, "output": 8,
       "source_url": "https://docs.z.ai/devpack/overview", "as_of": "2026-12-10",
-      "promo_half_rate_until": "2026-12-24", "promo_half_rate": {"input": 1.15, "cacheRead": 0.28, "output": 4}},
+      "promo_half_rate_from": "2026-11-24", "promo_half_rate_until": "2026-12-24", "promo_half_rate": {"input": 1.15, "cacheRead": 0.28, "output": 4}},
     "glm-5.3": {"input": 6.9, "cacheRead": 1.7, "output": 24,
       "source_url": "https://docs.z.ai/devpack/overview", "as_of": "2026-12-10"},
     "glm-5.4": {"input": 4.6, "cacheRead": 1.1, "output": 16,
       "source_url": "https://docs.z.ai/devpack/overview", "as_of": "2026-12-10"}
+  },
+  "offpeak_discount": {
+    "factor": 0.5,
+    "peak_days": "Mon-Fri",
+    "peak_hours_utc": "06:00-10:00",
+    "applies_to_vendor": "z.ai",
+    "source_url": "https://docs.z.ai/devpack/overview",
+    "as_of": "2026-12-10",
+    "estimated": true,
+    "note": "EST lever: off-peak consumption (outside Mon-Fri 06:00-10:00 UTC) counts at half credits per the vendor docs; the exact boundary semantics are approximated — treat promo-on numbers as EST, not quoted rates."
   },
   "paygo_rates_per_mtok": {
     "glm-5.3-flash": {"input": 0.15, "output": 0.5, "cacheRead": 0.03,

@@ -106,7 +106,36 @@
         var input = rateOf(e.input, -1);
         var output = rateOf(e.output, -1);
         if (input < 0 || output < 0) continue; // a coefficient set that cannot weigh anything
-        mults[m] = { input: input, cacheRead: rateOf(e.cacheRead, 0), output: output };
+        var entry = { input: input, cacheRead: rateOf(e.cacheRead, 0), output: output };
+        // EST promo lever fields (documented vendor promos): per-model
+        // half-rate coefficient swap inside [promo_from, promo_until]
+        var pr = e.promo_half_rate;
+        var pf = typeof e.promo_half_rate_from === 'string' ? e.promo_half_rate_from : '';
+        var pu = typeof e.promo_half_rate_until === 'string' ? e.promo_half_rate_until : '';
+        if (pr && typeof pr === 'object' && pf && pu &&
+            rateOf(pr.input, -1) >= 0 && rateOf(pr.output, -1) >= 0) {
+          entry.promo = {
+            input: rateOf(pr.input, input),
+            cacheRead: rateOf(pr.cacheRead, rateOf(e.cacheRead, 0)),
+            output: rateOf(pr.output, output),
+          };
+          entry.promoFrom = pf;
+          entry.promoUntil = pu;
+        }
+        mults[m] = entry;
+      }
+    }
+    // EST off-peak discount block: consumption outside the vendor-defined
+    // peak hours counts at `factor` (z.ai only; Kimi has no credit promos)
+    var rawOff = parsed.offpeak_discount;
+    var offpeak = null;
+    if (rawOff && typeof rawOff === 'object') {
+      var factor = num(rawOff.factor);
+      var hours = typeof rawOff.peak_hours_utc === 'string' ? rawOff.peak_hours_utc.split('-') : [];
+      var fromH = hours.length === 2 ? parseInt(hours[0].slice(0, 2), 10) : NaN;
+      var toH = hours.length === 2 ? parseInt(hours[1].slice(0, 2), 10) : NaN;
+      if (factor != null && factor > 0 && factor <= 1 && Number.isFinite(fromH) && Number.isFinite(toH) && 0 <= fromH && fromH < toH && toH <= 24) {
+        offpeak = { factor: factor, fromH: fromH, toH: toH, estimated: rawOff.estimated === true };
       }
     }
     var reqCoeff = num(parsed.requests_coefficient);
@@ -116,6 +145,7 @@
       notes: Array.isArray(parsed.notes) ? parsed.notes.filter(function (n) { return typeof n === 'string'; }) : [],
       requestsCoefficient: reqCoeff != null && reqCoeff > 0 ? reqCoeff : 1,
       multipliers: mults,
+      offpeak: offpeak,
       tiers: tiers,
     };
   }
@@ -150,6 +180,145 @@
    * carry no requests counter -> 0, i.e. Kimi demand is under-observed there). */
   function rowRequests(row, coeff) {
     return (row.requests == null ? 0 : +row.requests || 0) * (coeff || 1);
+  }
+
+  /** Vendor peak hours (config, Mon-Fri 06:00-10:00 UTC): inside = no
+   * discount; everything else is off-peak. EST boundary approximation. */
+  function inPeakHours(tMs, offpeak) {
+    var d = new Date(tMs);
+    var day = d.getUTCDay(); // 0=Sun .. 6=Sat
+    var h = d.getUTCHours();
+    return day >= 1 && day <= 5 && h >= offpeak.fromH && h < offpeak.toH;
+  }
+
+  /**
+   * Quota demand of one leg row in the vendor's unit: z.ai credits via the
+   * per-model coefficients (cacheRead counts at m.cacheRead), Kimi requests.
+   * With promos ON (EST): swap the model's half-rate coefficients inside its
+   * documented [promo_from, promo_until] date window (date-string compare,
+   * UTC) and multiply z.ai credits by the off-peak factor outside the peak
+   * hours. Unknown models stay 0 — never an invented coefficient.
+   */
+  function rowDemand(row, vendor, cfg, reqCoeff, promos) {
+    if (vendor === 'moonshot') return rowRequests(row, reqCoeff);
+    var mult = cfg.multipliers[row && row.model] || null;
+    if (!mult) return 0;
+    var inp = mult.input, ca = mult.cacheRead, ou = mult.output;
+    if (promos && mult.promo) {
+      var day = typeof row.at === 'string' && row.at.length >= 10 ? row.at.slice(0, 10) : '';
+      if (day && mult.promoFrom <= day && day <= mult.promoUntil) {
+        inp = mult.promo.input;
+        ca = mult.promo.cacheRead;
+        ou = mult.promo.output;
+      }
+    }
+    var cacheRaw = row.cacheRead != null ? row.cacheRead : row.cache_read;
+    var v = ((+row.prompt || 0) * inp + (+cacheRaw || 0) * ca + (+row.completion || 0) * ou) / CREDITS_PER;
+    if (promos && cfg.offpeak && !inPeakHours(Date.parse(row.at), cfg.offpeak)) v *= cfg.offpeak.factor;
+    return v;
+  }
+
+  /**
+   * FEFO drain exactly as the factory consumes provider accounts: k accounts
+   * in purchase order, each a ROLLING 5h quota (deque of (ts, value), evict
+   * entries with ts <= t-5h) + an ISO-week sum (lazy reset when a routed row
+   * lands in a new week). Every demand unit goes to the FIRST account with
+   * headroom in BOTH its window and week; accounts are created lazily up to
+   * k (account i+1 sees demand only when 1..i cannot take it); with all k
+   * full -> breach. Returns {breaches, firstBreachTs, fullActivationTs}.
+   */
+  function fefoSimulate(events, tier, k) {
+    var cap5 = tier.per5hCap != null ? tier.per5hCap : Infinity;
+    var capw = tier.weeklyCap != null ? tier.weeklyCap : Infinity;
+    var acts = []; // {deq: [{t,v}], wk: isoWeek, wkSum}
+    var breaches = 0, firstBreachTs = null, activationTs = null;
+    for (var i = 0; i < events.length; i++) {
+      var e = events[i];
+      var wk = isoWeekName(e.t);
+      var placed = false;
+      for (var a = 0; a < acts.length; a++) {
+        var acc = acts[a];
+        while (acc.deq.length && acc.deq[0].t <= e.t - WIN5_MS) acc.deq.shift();
+        if (acc.wk !== wk) { acc.wk = wk; acc.wkSum = 0; }
+        var s5 = 0;
+        for (var q = 0; q < acc.deq.length; q++) s5 += acc.deq[q].v;
+        if (s5 + e.v <= cap5 + 1e-9 && acc.wkSum + e.v <= capw + 1e-9) {
+          acc.deq.push({ t: e.t, v: e.v });
+          acc.wkSum += e.v;
+          placed = true;
+          if (a === k - 1 && activationTs == null) activationTs = e.t;
+          break;
+        }
+      }
+      if (!placed) {
+        if (acts.length < k) {
+          acts.push({ deq: [{ t: e.t, v: e.v }], wk: wk, wkSum: e.v });
+          if (acts.length === k && activationTs == null) activationTs = e.t;
+        } else {
+          breaches += 1;
+          if (firstBreachTs == null) firstBreachTs = e.t;
+        }
+      }
+    }
+    return { breaches: breaches, firstBreachTs: firstBreachTs, fullActivationTs: activationTs };
+  }
+
+  /**
+   * Minimal zero-breach k over the period, searched upward from the naive k
+   * (a valid lower bound: FEFO-feasible k implies every window sum <= k*cap,
+   * hence naive k <= fefo k; feasibility is monotone in k, so the linear walk
+   * finds the true minimum). One probe below the naive k records the breach
+   * story that shows WHY the extra subscription is needed. A tier whose cap
+   * a SINGLE row already exceeds is infeasible at every k (legs cannot be
+   * split mid-window) -> k null + the over-cap row count.
+   */
+  function fefoSolve(events, tier, kNaive) {
+    var cap5 = tier.per5hCap;
+    if (cap5 == null) cap5 = Infinity;
+    var over = 0, maxRow = 0, firstOverTs = null;
+    for (var i = 0; i < events.length; i++) {
+      if (events[i].v > cap5) {
+        over += 1;
+        if (firstOverTs == null) firstOverTs = events[i].t;
+      }
+      if (events[i].v > maxRow) maxRow = events[i].v;
+    }
+    if (over) {
+      return {
+        k: null, infeasible: true, overCapRows: over, maxSingleRow: Math.round(maxRow * 10) / 10,
+        firstBreachTs: fmtIsoMinute(firstOverTs),
+        reason: 'single-leg demand exceeds the per-5h cap at some k — legs cannot be split',
+      };
+    }
+    var start = Math.max(Math.floor(kNaive) || 1, 1);
+    var walk = [];
+    var lowerProbe = Math.max(1, start - 1);
+    if (lowerProbe < start) { // record WHY the naive k is needed (informative only)
+      var probe = fefoSimulate(events, tier, lowerProbe);
+      walk.push([lowerProbe, probe.breaches, probe.firstBreachTs]);
+    }
+    for (var k = start; k <= start + 200; k++) {
+      var sim = fefoSimulate(events, tier, k);
+      walk.push([k, sim.breaches, sim.firstBreachTs]);
+      if (sim.breaches === 0) {
+        var lower = walk.length >= 2 ? walk[walk.length - 2] : null;
+        return {
+          k: k, infeasible: false,
+          breachesAtLowerK: lower ? lower[1] : null,
+          firstBreachAtLowerTs: lower ? fmtIsoMinute(lower[2]) : null,
+          fullActivationTs: fmtIsoMinute(sim.fullActivationTs),
+        };
+      }
+    }
+    return {
+      k: null, infeasible: true, overCapRows: 0, maxSingleRow: Math.round(maxRow * 10) / 10,
+      firstBreachTs: null, reason: 'no zero-breach k within naive k + 200',
+    };
+  }
+
+  /** ts(ms) -> ISO minute string (JS-side twin of the python fmt_ts). */
+  function fmtIsoMinute(ms) {
+    return ms == null ? null : new Date(ms).toISOString().slice(0, 16) + 'Z';
   }
 
   /** Keep rows inside the modal's period (cutoff ms inclusive), all-time when
@@ -314,11 +483,15 @@
    * The whole EXPERIMENTAL fit for one repo's in-window rows:
    * per vendor pool (only pools with demand — empty pools stay silent):
    *   unit, rows, Σ demand, sliding-5h peak (+start), peak week, per-tier
-   *   verdicts; plus the cheapest covering combo across vendors.
-   * Repos whose models carry no vendor scope produce zero vendor pools —
-   * the caller renders nothing (no invented coverage).
+   *   verdicts with FEFO solve results, plus the cheapest covering combo —
+   *   tiers whose FEFO k resolves (every single leg fits an account) are
+   *   preferred over naive-fallback tiers (a naive cover is a lower bound
+   *   the factory cannot actually operate when legs exceed an account cap).
+   * opts.promos (EST): apply the config's documented promo coefficient swap
+   * + off-peak discount to the z.ai demand before every computation.
    */
-  function planFit(rows, cfg, reqCoeff) {
+  function planFit(rows, cfg, reqCoeff, opts) {
+    var promos = !!(opts && opts.promos);
     var coeff = typeof reqCoeff === 'number' && reqCoeff > 0
       ? reqCoeff
       : (cfg && cfg.requestsCoefficient) || 1;
@@ -333,12 +506,12 @@
       var vtiers = cfg.tiers.filter(function (t) { return t.vendor === vendor; });
       var vrows = rows.filter(function (r) { return vendorOf(r && r.model, vtiers) === vendor; });
       if (!vrows.length) continue;
-      var valueFn = vendor === 'moonshot'
-        ? function (r) { return rowRequests(r, coeff); }
-        : function (r) { return rowCredits(r, cfg.multipliers[r.model] || null); };
+      var valueFn = function (r) { return rowDemand(r, vendor, cfg, coeff, promos); };
       var events = demandEvents(vrows, valueFn);
       if (!events.length) continue; // scoped rows exist but none carry a quota value
       var stats = demandStats(events);
+      var tierRows = vtiers.map(function (t) { return solveTier(stats, t); });
+      for (var tr = 0; tr < tierRows.length; tr++) tierRows[tr].fefo = fefoSolve(events, tierRows[tr], tierRows[tr].k);
       pools.push({
         vendor: vendor,
         unit: vtiers[0].units,
@@ -349,7 +522,7 @@
         fixedWindows: stats.fixedWindows,
         peakWeek: stats.peakWeek,
         peakWeekName: stats.peakWeekName,
-        tiers: vtiers.map(function (t) { return solveTier(stats, t); }),
+        tiers: tierRows,
       });
     }
     var parts = [];
@@ -358,25 +531,35 @@
     for (var p = 0; p < pools.length; p++) {
       var best = null;
       for (var t2 = 0; t2 < pools[p].tiers.length; t2++) {
-        var tr = pools[p].tiers[t2];
-        if (!best || tr.coverUsd < best.coverUsd || (tr.coverUsd === best.coverUsd && tr.k < best.k)) best = tr;
+        var trr = pools[p].tiers[t2];
+        var fefoK = trr.fefo && trr.fefo.k != null ? trr.fefo.k : null;
+        var kEff = fefoK != null ? fefoK : trr.k;
+        var cover = Math.round(kEff * trr.monthlyPrice * 100) / 100;
+        var cand = {
+          vendor: trr.vendor,
+          tier: trr.plan + ' ' + trr.name,
+          k: kEff,
+          naiveK: trr.k,
+          fefoK: fefoK,
+          fitted: fefoK != null ? 'fefo' : 'naive',
+          price: trr.monthlyPrice,
+          costUsd: cover,
+          estimated: trr.capsEstimated,
+          fefo: trr.fefo,
+        };
+        if (!best
+          || (cand.fitted === 'fefo' && best.fitted !== 'fefo')
+          || (cand.fitted === best.fitted && (cover < best.costUsd || (cover === best.costUsd && cand.k < best.k)))) best = cand;
       }
       if (!best) continue;
-      totalUsd += best.coverUsd;
-      anyEstimated = anyEstimated || best.capsEstimated;
-      parts.push({
-        vendor: best.vendor,
-        tier: best.plan + ' ' + best.name,
-        k: best.k,
-        price: best.monthlyPrice,
-        costUsd: best.coverUsd,
-        estimated: best.capsEstimated,
-      });
+      totalUsd += best.costUsd;
+      anyEstimated = anyEstimated || best.estimated;
+      parts.push(best);
     }
     totalUsd = Math.round(totalUsd * 100) / 100;
     return {
       pools: pools,
-      cheapestCombo: { parts: parts, totalUsd: totalUsd, anyEstimated: anyEstimated },
+      cheapestCombo: { parts: parts, totalUsd: totalUsd, anyEstimated: anyEstimated, promos: promos },
     };
   }
 
@@ -386,6 +569,7 @@
     vendorOf: vendorOf,
     rowCredits: rowCredits,
     rowRequests: rowRequests,
+    rowDemand: rowDemand,
     filterRowsByCutoff: filterRowsByCutoff,
     spanDays: spanDays,
     demandEvents: demandEvents,
@@ -395,6 +579,8 @@
     naiveK: naiveK,
     soloBreaches: soloBreaches,
     solveTier: solveTier,
+    fefoSimulate: fefoSimulate,
+    fefoSolve: fefoSolve,
     planFit: planFit,
   };
 });
