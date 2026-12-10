@@ -1,3 +1,374 @@
+var __create = Object.create;
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getProtoOf = Object.getPrototypeOf;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __commonJS = (cb, mod) => function __require() {
+  try {
+    return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+  } catch (e) {
+    throw mod = 0, e;
+  }
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
+
+// js/src/scripts/planFit.js
+var require_planFit = __commonJS({
+  "js/src/scripts/planFit.js"(exports, module) {
+    (function(root, factory) {
+      var api = factory();
+      if (typeof module === "object" && module.exports) module.exports = api;
+      if (root && typeof root === "object") root.FACTORY_PLAN_FIT = api;
+    })(typeof globalThis !== "undefined" ? globalThis : exports, function() {
+      "use strict";
+      var WIN5_MS = 5 * 3600 * 1e3;
+      var MS_DAY = 24 * 3600 * 1e3;
+      var CREDITS_PER = 1e4;
+      function num(v) {
+        var n = +v;
+        return Number.isFinite(n) ? n : null;
+      }
+      function capOf(v) {
+        if (v == null) return null;
+        var n = num(v);
+        return n != null && n >= 0 ? n : null;
+      }
+      function rateOf(v, d) {
+        var n = num(v);
+        return n != null && n >= 0 ? n : d;
+      }
+      function parseVendorTiers2(parsed) {
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        var raw = Array.isArray(parsed.tiers) ? parsed.tiers : [];
+        var tiers = [];
+        for (var i = 0; i < raw.length; i++) {
+          var t = raw[i];
+          if (!t || typeof t !== "object") continue;
+          var price = num(t.monthly_price);
+          var vendor = typeof t.vendor === "string" ? t.vendor : "";
+          var scope = Array.isArray(t.model_scope) ? t.model_scope.filter(function(p) {
+            return typeof p === "string" && p;
+          }) : [];
+          if (price == null || price < 0 || !vendor || !scope.length) continue;
+          var est = t.estimated_fields && typeof t.estimated_fields === "object" ? t.estimated_fields : {};
+          tiers.push({
+            vendor,
+            plan: typeof t.plan === "string" ? t.plan : vendor,
+            name: typeof t.name === "string" ? t.name : "",
+            monthlyPrice: price,
+            units: typeof t.units === "string" ? t.units : "",
+            per5hCap: capOf(t.per5h_cap),
+            weeklyCap: capOf(t.weekly_cap),
+            monthlyCap: capOf(t.monthly_cap),
+            modelScope: scope,
+            sourceUrl: typeof t.source_url === "string" ? t.source_url : "",
+            asOf: typeof t.as_of === "string" ? t.as_of : "",
+            estimated: t.estimated === true,
+            estimatedFields: est,
+            capsEstimated: Object.keys(est).some(function(k) {
+              return k.indexOf("cap") !== -1;
+            })
+          });
+        }
+        if (!tiers.length) return null;
+        var mults = /* @__PURE__ */ Object.create(null);
+        var rawMults = parsed.model_quota_multipliers;
+        if (rawMults && typeof rawMults === "object" && !Array.isArray(rawMults)) {
+          for (var m in rawMults) {
+            if (!Object.prototype.hasOwnProperty.call(rawMults, m) || m === "default") continue;
+            var e = rawMults[m];
+            if (!e || typeof e !== "object") continue;
+            var input = rateOf(e.input, -1);
+            var output = rateOf(e.output, -1);
+            if (input < 0 || output < 0) continue;
+            mults[m] = { input, cacheRead: rateOf(e.cacheRead, 0), output };
+          }
+        }
+        var reqCoeff = num(parsed.requests_coefficient);
+        return {
+          experimental: parsed.experimental === true,
+          asOf: typeof parsed.as_of === "string" ? parsed.as_of : "",
+          notes: Array.isArray(parsed.notes) ? parsed.notes.filter(function(n) {
+            return typeof n === "string";
+          }) : [],
+          requestsCoefficient: reqCoeff != null && reqCoeff > 0 ? reqCoeff : 1,
+          multipliers: mults,
+          tiers
+        };
+      }
+      function vendorOf(model, tiers) {
+        if (model == null || model === "") return null;
+        var s = String(model);
+        for (var i = 0; i < tiers.length; i++) {
+          var scope = tiers[i].modelScope;
+          for (var j = 0; j < scope.length; j++) {
+            var pat = scope[j].replace(/\*+$/, "");
+            if (s === pat || s.indexOf(pat) === 0) return tiers[i].vendor;
+          }
+        }
+        return null;
+      }
+      function rowCredits(row, mult) {
+        if (!mult) return 0;
+        var cacheRaw = row.cacheRead != null ? row.cacheRead : row.cache_read;
+        var cacheRead = +cacheRaw || 0;
+        return ((+row.prompt || 0) * mult.input + cacheRead * mult.cacheRead + (+row.completion || 0) * mult.output) / CREDITS_PER;
+      }
+      function rowRequests(row, coeff) {
+        return (row.requests == null ? 0 : +row.requests || 0) * (coeff || 1);
+      }
+      function filterRowsByCutoff2(rows, cutoffMs) {
+        if (!Array.isArray(rows)) return [];
+        if (cutoffMs == null) return rows.slice();
+        return rows.filter(function(r) {
+          if (!r || typeof r.at !== "string") return false;
+          var t = Date.parse(r.at);
+          return Number.isFinite(t) && t >= cutoffMs;
+        });
+      }
+      function spanDays2(rows) {
+        var ts = (Array.isArray(rows) ? rows : []).map(function(r) {
+          return r && typeof r.at === "string" ? Date.parse(r.at) : NaN;
+        }).filter(function(t) {
+          return Number.isFinite(t);
+        });
+        if (!ts.length) return null;
+        return Math.max((Math.max.apply(null, ts) - Math.min.apply(null, ts)) / MS_DAY, 1 / 24);
+      }
+      function demandEvents(rows, valueFn) {
+        var ev = [];
+        for (var i = 0; i < rows.length; i++) {
+          var t = rows[i] && typeof rows[i].at === "string" ? Date.parse(rows[i].at) : NaN;
+          var v = valueFn(rows[i]);
+          if (Number.isFinite(t) && v > 0) ev.push({ t, v });
+        }
+        ev.sort(function(a, b) {
+          return a.t - b.t;
+        });
+        return ev;
+      }
+      function isoWeekName(ms) {
+        var d = new Date(ms);
+        var t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+        var day = t.getUTCDay() || 7;
+        t.setUTCDate(t.getUTCDate() + 4 - day);
+        var yearStart = Date.UTC(t.getUTCFullYear(), 0, 1);
+        var week = Math.ceil(((t.getTime() - yearStart) / MS_DAY + 1) / 7);
+        return t.getUTCFullYear() + "-W" + (week < 10 ? "0" + week : week);
+      }
+      function slidingPeak(events) {
+        var pre = [0];
+        for (var i = 0; i < events.length; i++) pre.push(pre[i] + events[i].v);
+        var ts = events.map(function(e) {
+          return e.t;
+        });
+        var best = { peak: 0, startTs: null };
+        var j = 0;
+        for (var i2 = 0; i2 < ts.length; i2++) {
+          var lim = ts[i2] + WIN5_MS - 1e-6;
+          while (j < ts.length && ts[j] <= lim) j++;
+          var s = pre[j] - pre[i2];
+          if (s > best.peak) best = { peak: s, startTs: ts[i2] };
+        }
+        return best;
+      }
+      function demandStats(events) {
+        var fixed = /* @__PURE__ */ Object.create(null);
+        var weeks = /* @__PURE__ */ Object.create(null);
+        var total = 0;
+        for (var i = 0; i < events.length; i++) {
+          var e = events[i];
+          total += e.v;
+          var w = Math.floor(e.t / WIN5_MS) * WIN5_MS;
+          fixed[w] = (fixed[w] || 0) + e.v;
+          var wk = isoWeekName(e.t);
+          weeks[wk] = (weeks[wk] || 0) + e.v;
+        }
+        var peakWeek = 0;
+        var peakWeekName = null;
+        for (var k in weeks) {
+          if (weeks[k] > peakWeek) {
+            peakWeek = weeks[k];
+            peakWeekName = k;
+          }
+        }
+        var sp = events.length ? slidingPeak(events) : { peak: 0, startTs: null };
+        return {
+          total,
+          slidingPeak5h: sp.peak,
+          slidingPeakStartTs: sp.startTs,
+          fixedWindows: fixed,
+          weeks,
+          peakWeek,
+          peakWeekName
+        };
+      }
+      function naiveK(stats, tier) {
+        var ks = [];
+        if (tier.per5hCap) ks.push([Math.ceil(stats.slidingPeak5h / tier.per5hCap), "5h sliding peak"]);
+        if (tier.weeklyCap) ks.push([Math.ceil(stats.peakWeek / tier.weeklyCap), "weekly peak"]);
+        if (tier.monthlyCap) ks.push([Math.ceil(stats.total / tier.monthlyCap), "monthly total"]);
+        if (!ks.length) return { k: 1, binding: "no published cap (unverifiable)" };
+        var k = 1;
+        for (var i = 0; i < ks.length; i++) if (ks[i][0] > k) k = ks[i][0];
+        var binding = ks.filter(function(x) {
+          return x[0] === k;
+        }).map(function(x) {
+          return x[1];
+        }).join(" + ");
+        return { k, binding };
+      }
+      function soloBreaches(stats, tier) {
+        var windows = 0;
+        var byWeek = /* @__PURE__ */ Object.create(null);
+        if (tier.per5hCap) {
+          for (var w in stats.fixedWindows) {
+            if (stats.fixedWindows[w] > tier.per5hCap) {
+              windows += 1;
+              var wk = isoWeekName(+w);
+              byWeek[wk] = (byWeek[wk] || 0) + 1;
+            }
+          }
+        }
+        var breachedWeeks = 0;
+        if (tier.weeklyCap) {
+          for (var k in stats.weeks) if (stats.weeks[k] > tier.weeklyCap) breachedWeeks += 1;
+        }
+        return { windows, weeks: breachedWeeks, byWeek };
+      }
+      function solveTier(stats, tier) {
+        var nk = naiveK(stats, tier);
+        var cap5 = tier.per5hCap != null ? tier.per5hCap : Infinity;
+        var capw = tier.weeklyCap != null ? tier.weeklyCap : Infinity;
+        var breaches = soloBreaches(stats, tier);
+        return {
+          vendor: tier.vendor,
+          plan: tier.plan,
+          name: tier.name,
+          units: tier.units,
+          monthlyPrice: tier.monthlyPrice,
+          per5hCap: tier.per5hCap,
+          weeklyCap: tier.weeklyCap,
+          monthlyCap: tier.monthlyCap,
+          sourceUrl: tier.sourceUrl,
+          asOf: tier.asOf,
+          estimatedFields: tier.estimatedFields,
+          capsEstimated: tier.capsEstimated,
+          k: nk.k,
+          binding: nk.binding,
+          soloFits: stats.slidingPeak5h <= cap5 && stats.peakWeek <= capw,
+          coverUsd: Math.round(nk.k * tier.monthlyPrice * 100) / 100,
+          breachedWindows: breaches.windows,
+          breachedWeeks: breaches.weeks
+        };
+      }
+      function planFit3(rows, cfg, reqCoeff) {
+        var coeff = typeof reqCoeff === "number" && reqCoeff > 0 ? reqCoeff : cfg && cfg.requestsCoefficient || 1;
+        var vendors = [];
+        var seen = /* @__PURE__ */ Object.create(null);
+        for (var i = 0; i < cfg.tiers.length; i++) {
+          if (!seen[cfg.tiers[i].vendor]) {
+            seen[cfg.tiers[i].vendor] = true;
+            vendors.push(cfg.tiers[i].vendor);
+          }
+        }
+        var pools = [];
+        for (var v = 0; v < vendors.length; v++) {
+          var vendor = vendors[v];
+          var vtiers = cfg.tiers.filter(function(t) {
+            return t.vendor === vendor;
+          });
+          var vrows = rows.filter(function(r) {
+            return vendorOf(r && r.model, vtiers) === vendor;
+          });
+          if (!vrows.length) continue;
+          var valueFn = vendor === "moonshot" ? function(r) {
+            return rowRequests(r, coeff);
+          } : function(r) {
+            return rowCredits(r, cfg.multipliers[r.model] || null);
+          };
+          var events = demandEvents(vrows, valueFn);
+          if (!events.length) continue;
+          var stats = demandStats(events);
+          pools.push({
+            vendor,
+            unit: vtiers[0].units,
+            rows: vrows.length,
+            total: stats.total,
+            slidingPeak5h: stats.slidingPeak5h,
+            slidingPeakStartTs: stats.slidingPeakStartTs,
+            fixedWindows: stats.fixedWindows,
+            peakWeek: stats.peakWeek,
+            peakWeekName: stats.peakWeekName,
+            tiers: vtiers.map(function(t) {
+              return solveTier(stats, t);
+            })
+          });
+        }
+        var parts = [];
+        var totalUsd = 0;
+        var anyEstimated = false;
+        for (var p = 0; p < pools.length; p++) {
+          var best = null;
+          for (var t2 = 0; t2 < pools[p].tiers.length; t2++) {
+            var tr = pools[p].tiers[t2];
+            if (!best || tr.coverUsd < best.coverUsd || tr.coverUsd === best.coverUsd && tr.k < best.k) best = tr;
+          }
+          if (!best) continue;
+          totalUsd += best.coverUsd;
+          anyEstimated = anyEstimated || best.capsEstimated;
+          parts.push({
+            vendor: best.vendor,
+            tier: best.plan + " " + best.name,
+            k: best.k,
+            price: best.monthlyPrice,
+            costUsd: best.coverUsd,
+            estimated: best.capsEstimated
+          });
+        }
+        totalUsd = Math.round(totalUsd * 100) / 100;
+        return {
+          pools,
+          cheapestCombo: { parts, totalUsd, anyEstimated }
+        };
+      }
+      return {
+        WIN5_MS,
+        parseVendorTiers: parseVendorTiers2,
+        vendorOf,
+        rowCredits,
+        rowRequests,
+        filterRowsByCutoff: filterRowsByCutoff2,
+        spanDays: spanDays2,
+        demandEvents,
+        isoWeekName,
+        slidingPeak,
+        demandStats,
+        naiveK,
+        soloBreaches,
+        solveTier,
+        planFit: planFit3
+      };
+    });
+  }
+});
+
 // js/src/data/protoBoard.ts
 var factories = [
   {
@@ -613,6 +984,7 @@ function computeRepoOverview(tokensMap, archiveItems, snapshotMergedCards, nowMs
 }
 
 // js/src/scripts/proto-board.ts
+var planFit = __toESM(require_planFit());
 var ALL_LANES = [...laneOrder, ...backlogColumns];
 var TITLES = Object.fromEntries(ALL_LANES.map((l) => [l.id, l.title]));
 var board = document.getElementById("board");
@@ -1844,6 +2216,13 @@ async function fetchPricing(repo) {
   pricingTables[repo] = { table: parsed ?? null, at: Date.now() };
   return pricingTables[repo].table;
 }
+var vendorTiersCache;
+async function fetchVendorTiers() {
+  if (vendorTiersCache !== void 0) return vendorTiersCache;
+  const parsed = await fetchJson("./data/vendor-subscriptions.json").then((d) => planFit.parseVendorTiers(d)).catch(() => null);
+  vendorTiersCache = parsed;
+  return vendorTiersCache;
+}
 function anWindowLabel(days) {
   if (days == null) return "all-time";
   if (days === 1) return "24h";
@@ -1939,7 +2318,10 @@ async function openAnalytics() {
   leadChart.innerHTML = "";
   reposBox.innerHTML = "";
   const nowMs = Date.now();
-  const bundles = await Promise.all(factories.map((_, idx) => fetchFactoryBundle(idx, nowMs, anWindowDays)));
+  const [bundles, subCfg] = await Promise.all([
+    Promise.all(factories.map((_, idx) => fetchFactoryBundle(idx, nowMs, anWindowDays))),
+    fetchVendorTiers()
+  ]);
   if (seq !== anSeq || modal.hidden || anView.hidden) return;
   const grandTotalTokens = bundles.reduce((s, b) => s + b.overview.totalTokens, 0);
   const grandRead = bundles.reduce((s, b) => s + (b.overview.tokens?.read ?? 0), 0);
@@ -2129,6 +2511,153 @@ async function openAnalytics() {
     card.appendChild(sparkWrap);
     reposBox.appendChild(card);
   });
+  const subBody = document.getElementById("an-sub-body");
+  if (subBody) renderSubFit(subBody, bundles, subCfg, nowMs, anWindowDays, winLabel);
+}
+function subFmtInt(n) {
+  if (!Number.isFinite(n)) return "\u2014";
+  if (n > 0 && n < 1) return "<1";
+  return Math.round(n).toLocaleString("en-US");
+}
+function subFmtTs(ms) {
+  return ms != null ? new Date(ms).toISOString().slice(0, 16) + "Z" : "\u2014";
+}
+function subEstMark(title) {
+  const s = document.createElement("span");
+  s.className = "anSubFit__est";
+  s.textContent = "*";
+  s.title = title;
+  return s;
+}
+function subEstTitle(t) {
+  const fields = Object.keys(t.estimatedFields).filter((k) => k.indexOf("cap") !== -1).map((k) => k + ": " + t.estimatedFields[k]).join(" | ");
+  return fields || "cap estimated \u2014 vendor publishes no number";
+}
+function subVerdictText(t) {
+  let v = t.soloFits ? "solo fits" : "needs k=" + t.k + " parallel subs (" + t.binding + ")";
+  if (!t.soloFits && t.breachedWindows > 0) {
+    v += " \xB7 solo throttles in " + t.breachedWindows + " fixed 5h window" + (t.breachedWindows === 1 ? "" : "s");
+    if (t.breachedWeeks > 0) v += " + " + t.breachedWeeks + " breached week" + (t.breachedWeeks === 1 ? "" : "s");
+  }
+  if (t.capsEstimated) v += " \xB7 CAPS ESTIMATED (unpublished)";
+  if (t.vendor === "moonshot" && t.monthlyCap == null) v += " \xB7 monthly pool undisclosed \u2014 monthly fit unverifiable";
+  return v;
+}
+function subPoolLine(pool, winLabel) {
+  const unit = pool.unit === "requests" ? "req" : "cr";
+  return pool.vendor + " \u2014 unit: " + pool.unit + " \xB7 \u03A3 " + subFmtInt(pool.total) + " " + unit + " in " + winLabel + " \xB7 sliding-5h peak " + subFmtInt(pool.slidingPeak5h) + " " + unit + " @ " + subFmtTs(pool.slidingPeakStartTs) + " \xB7 peak week " + (pool.peakWeekName ?? "\u2014") + ": " + subFmtInt(pool.peakWeek) + " " + unit;
+}
+function subFitTable(pool) {
+  const table = document.createElement("table");
+  table.className = "anSubFit__table";
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  ["tier", "$/mo", "cap/5h", "cap/week", "solo fits?", "k", "cover $/mo", "verdict (EXPERIMENTAL)"].forEach((h) => {
+    const th = document.createElement("th");
+    th.textContent = h;
+    th.scope = "col";
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  for (const t of pool.tiers) {
+    const tr = document.createElement("tr");
+    const cells = [
+      [t.vendor + " " + t.plan + " " + t.name, t.capsEstimated],
+      [fmtUsd(t.monthlyPrice)],
+      [t.per5hCap != null ? subFmtInt(t.per5hCap) : "\u2014", t.capsEstimated && t.per5hCap != null],
+      [t.weeklyCap != null ? subFmtInt(t.weeklyCap) : "\u2014", t.capsEstimated && t.weeklyCap != null],
+      [t.soloFits ? "yes" : "no"],
+      [String(t.k)],
+      [fmtUsd(t.coverUsd) + "/mo", t.capsEstimated],
+      [subVerdictText(t)]
+    ];
+    for (const [txt, est] of cells) {
+      const td = document.createElement("td");
+      td.textContent = txt;
+      if (est) td.appendChild(subEstMark(subEstTitle(t)));
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  return table;
+}
+function subRepoBlock(b, fit, rows, windowDays, winLabel) {
+  const box = document.createElement("div");
+  box.className = "anSubFit__repo";
+  const head = document.createElement("div");
+  head.className = "anSubFit__repoHead";
+  const dot = document.createElement("span");
+  dot.className = "board__selectDot";
+  dot.style.background = b.factory.accent;
+  const name = document.createElement("span");
+  name.className = "anSubFit__repoName";
+  name.textContent = b.factory.name;
+  const tag = document.createElement("span");
+  tag.className = "anSubFit__repoTag";
+  tag.textContent = "EXPERIMENTAL plan fit \xB7 " + winLabel;
+  head.appendChild(dot);
+  head.appendChild(name);
+  head.appendChild(tag);
+  box.appendChild(head);
+  for (const pool of fit.pools) {
+    const line = document.createElement("p");
+    line.className = "anSubFit__demand";
+    line.textContent = subPoolLine(pool, winLabel);
+    box.appendChild(line);
+    box.appendChild(subFitTable(pool));
+  }
+  const cover = fit.cheapestCombo;
+  const partsLabel = cover.parts.map((p) => p.k + "\xD7 " + p.tier + " (" + fmtUsd(p.costUsd) + "/mo" + (p.estimated ? " *" : "") + ")").join(" + ");
+  const paygoUsd = b.overview.costUsd;
+  const days = windowDays ?? planFit.spanDays(rows);
+  const runRate = paygoUsd != null && days ? paygoUsd * 30 / days : null;
+  const ratio = runRate ? cover.totalUsd / runRate : null;
+  const tco = document.createElement("p");
+  tco.className = "anSubFit__tco";
+  tco.textContent = "TCO (experimental): pay-as-you-go " + (paygoUsd != null ? fmtUsd(paygoUsd) + " for " + winLabel + (runRate != null ? " \u2248 " + fmtUsd(runRate) + "/30d run-rate" : "") : "unavailable for this repo (no pricing table)") + " vs cheapest cover " + partsLabel + " = " + fmtUsd(cover.totalUsd) + "/mo" + (ratio != null ? " \u2014 " + ratio.toFixed(2) + "\xD7 the paygo run-rate" : "") + " (a subscription is a ceiling, not a meter).";
+  box.appendChild(tco);
+  return box;
+}
+function renderSubFit(body, bundles, cfg, nowMs, windowDays, winLabel) {
+  body.hidden = false;
+  body.innerHTML = "";
+  const head = document.createElement("p");
+  head.className = "anSubFit__note";
+  head.textContent = "EXPERIMENTAL \u2014 subscription plan fit from published vendor quota rules, computed on the same in-window tokens as the pay-as-you-go $ above (" + winLabel + "). Not a bill; every figure below is an estimate.";
+  body.appendChild(head);
+  if (!cfg) {
+    const p = document.createElement("p");
+    p.className = "anSubFit__empty";
+    p.textContent = "Vendor tier config unavailable (data/vendor-subscriptions.json missing or malformed) \u2014 the subscriptions view stays disabled rather than inventing tiers.";
+    body.appendChild(p);
+    return;
+  }
+  const cutoffMs = windowDays != null && windowDays > 0 ? nowMs - windowDays * 864e5 : null;
+  let rendered = 0;
+  for (const b of bundles) {
+    const rows = planFit.filterRowsByCutoff(
+      Object.values(b.tokensMap ?? {}).flatMap((r) => Array.isArray(r) ? r : []),
+      cutoffMs
+    );
+    if (!rows.length) continue;
+    const fit = planFit.planFit(rows, cfg);
+    if (!fit.pools.length) continue;
+    rendered += 1;
+    body.appendChild(subRepoBlock(b, fit, rows, windowDays, winLabel));
+  }
+  if (!rendered) {
+    const p = document.createElement("p");
+    p.className = "anSubFit__empty";
+    p.textContent = "No repository draws on a subscription-covered vendor pool (z.ai glm-* / Kimi Code kimi-*) in this period \u2014 nothing to fit, everything stays tokens-only.";
+    body.appendChild(p);
+  }
+  const foot = document.createElement("p");
+  foot.className = "anSubFit__foot";
+  foot.textContent = "* estimated input \u2014 vendor publishes no cap (conservative low end of the removed legacy range; Kimi monthly pool undisclosed, not enforced). Sliding-5h peaks approximate the vendors' rolling 5h clocks (window-alignment \xB15h); promos / off-peak discounts NOT applied \u2192 conservative ceilings; legacy rows without a requests counter understate Kimi demand. k = naive parallel-sub minimum (k\xB7cap \u2265 every sliding-5h and weekly peak), no leg-packing \u2014 assumes legs can be pinned to k accounts; ToS / account-pooling constraints unaudited. Quota facts as of " + cfg.asOf + " \u2014 sources ride with data/vendor-subscriptions.json.";
+  body.appendChild(foot);
 }
 function setActive(i) {
   activeIdx = i;
