@@ -572,6 +572,8 @@ suite('factoryPlanFit — module surface (browser global + test double-load)', f
     assert.contains(bundle, 'renderSubFit');
     assert.contains(bundle, 'EXPERIMENTAL', 'the view self-labels as experimental');
     assert.contains(bundle, 'vendorTiersCache', 'config cache follows the fetchPricing TTL pattern (null expires, usable config sticks)');
+    assert.contains(bundle, 'is-cheaper', 'the cheaper-than-paygo highlight state exists');
+    assert.contains(bundle, 'cheaper than pay-go', 'the quiet tag renders on the highlighted TCO line');
     // the expander markup itself lives in the two proto-board pages
     ['index.html', 'proto.html'].forEach(function (page) {
       var src = file_read({ path: page });

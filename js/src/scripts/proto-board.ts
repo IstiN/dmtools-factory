@@ -1930,12 +1930,22 @@ function subRepoBlock(b: RepoBundle, fit: ReturnType<typeof planFit.planFit>, ro
   const ratio = runRate ? cover.totalUsd / runRate : null;
   const tco = document.createElement('p');
   tco.className = 'anSubFit__tco';
+  // ONE highlight state: the FEFO cover is cheaper than the paygo anchor
+  // for the period — soft green, nothing loud; flips with filter/levers
+  const cheaper = runRate != null && cover.totalUsd < runRate;
+  if (cheaper) tco.classList.add('is-cheaper');
   tco.textContent = 'TCO (experimental): pay-as-you-go ' +
     (paygoUsd != null ? fmtUsd(paygoUsd) + ' for ' + winLabel + (runRate != null ? ' ≈ ' + fmtUsd(runRate) + '/30d run-rate' : '')
       : 'unavailable for this repo (no pricing table)') +
     ' vs FEFO cover ' + partsLabel + ' = ' + fmtUsd(cover.totalUsd) + '/mo' +
     (ratio != null ? ' — ' + ratio.toFixed(2) + '× the paygo run-rate' : '') +
     ' (a subscription is a ceiling, not a meter).';
+  if (cheaper) {
+    const tag = document.createElement('span');
+    tag.className = 'anSubFit__tag';
+    tag.textContent = 'cheaper than pay-go';
+    tco.appendChild(tag);
+  }
   box.appendChild(tco);
   return box;
 }
